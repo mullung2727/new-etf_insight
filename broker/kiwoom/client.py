@@ -32,6 +32,8 @@ _MIN_INTERVAL = float(os.getenv("KIWOOM_MIN_INTERVAL", "0.3"))  # 0.3s≈3.3/s
 _last_call = 0.0        # 직전 호출 monotonic ts
 _MAX_RETRIES = int(os.getenv("KIWOOM_MAX_RETRIES", "4"))  # 429 시 추가 재시도
 _BACKOFF_BASE = 0.2     # 0.2 → 0.4 → 0.8 → 1.6 지수 백오프
+_TRANSIENT_RETRIES = 2  # 조회 TR 일시 오류 재시도 횟수
+_TRANSIENT_DELAY = 0.3  # 재시도 전 대기(초)
 
 
 def _throttle() -> None:
@@ -95,6 +97,8 @@ def request(
     }
     url = f"{cfg.rest_host}{endpoint}"
     attempt = 0
+    transient_attempt = 0
+    cached: dict[str, Any] | None = None
     while True:
         _throttle()
         try:
@@ -111,12 +115,34 @@ def request(
             time.sleep(delay)
             attempt += 1
             continue
+
+        if api_id.startswith("ka") and transient_attempt < _TRANSIENT_RETRIES:
+            reason: str | None = None
+            parsed: dict[str, Any] | None = None
+            if resp.status_code in (502, 503, 504):
+                reason = f"HTTP {resp.status_code}"
+            elif resp.status_code == 200:
+                parsed = resp.json()
+                code = parsed.get("return_code")
+                if code == 6 or code == "6":
+                    reason = "return_code=6"
+            if reason is not None:
+                logger.warning(
+                    "%s transient error (%s) — retry %d/%d in %.2fs",
+                    api_id, reason, transient_attempt + 1,
+                    _TRANSIENT_RETRIES, _TRANSIENT_DELAY,
+                )
+                time.sleep(_TRANSIENT_DELAY)
+                transient_attempt += 1
+                continue
+            if parsed is not None:
+                cached = parsed
         break
 
     if resp.status_code != 200:
         raise KiwoomError(f"{api_id} HTTP {resp.status_code}: {resp.text[:300]}")
 
-    data = resp.json()
+    data = cached if cached is not None else resp.json()
     # Kiwoom signals logical errors in-body via return_code (0 == success).
     code = data.get("return_code")
     if code not in (None, 0, "0"):

@@ -107,5 +107,81 @@ class TestThrottle(_Base):
         self.assertEqual(self.sleeps, [])          # 첫 콜은 대기 없음
 
 
+class TestTransientRetry(_Base):
+    def test_ka_502_retries_then_succeeds(self):
+        seq = [FakeResp(502, text="bad gateway"),
+               FakeResp(502, text="bad gateway"),
+               FakeResp(200, {"return_code": 0, "ok": 1})]
+        calls = {"n": 0}
+
+        def post(*a, **k):
+            r = seq[calls["n"]]
+            calls["n"] += 1
+            return r
+
+        with patch.object(client, "_MIN_INTERVAL", 0), \
+             patch.object(client.httpx, "post", side_effect=post):
+            res = client.request("ka10004", "/ep", {})
+        self.assertEqual(res.data["ok"], 1)
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(self.sleeps.count(0.3), 2)
+
+    def test_ka_return_code_6_retries_then_succeeds(self):
+        seq = [FakeResp(200, {"return_code": 6, "return_msg": "transient"}),
+               FakeResp(200, {"return_code": 0, "ok": 1})]
+        calls = {"n": 0}
+
+        def post(*a, **k):
+            r = seq[calls["n"]]
+            calls["n"] += 1
+            return r
+
+        with patch.object(client, "_MIN_INTERVAL", 0), \
+             patch.object(client.httpx, "post", side_effect=post):
+            res = client.request("ka10075", "/ep", {})
+        self.assertEqual(res.data["ok"], 1)
+        self.assertEqual(calls["n"], 2)
+
+    def test_ka_502_exhausts_then_raises(self):
+        calls = {"n": 0}
+
+        def post(*a, **k):
+            calls["n"] += 1
+            return FakeResp(502, text="bad gateway")
+
+        with patch.object(client, "_MIN_INTERVAL", 0), \
+             patch.object(client.httpx, "post", side_effect=post):
+            with self.assertRaises(KiwoomError) as ctx:
+                client.request("ka10004", "/ep", {})
+        self.assertIn("HTTP 502", str(ctx.exception))
+        self.assertEqual(calls["n"], 3)
+
+    def test_kt_502_no_retry(self):
+        calls = {"n": 0}
+
+        def post(*a, **k):
+            calls["n"] += 1
+            return FakeResp(502, text="bad gateway")
+
+        with patch.object(client, "_MIN_INTERVAL", 0), \
+             patch.object(client.httpx, "post", side_effect=post):
+            with self.assertRaises(KiwoomError):
+                client.request("kt10000", "/ep", {})
+        self.assertEqual(calls["n"], 1)
+
+    def test_kt_return_code_6_no_retry(self):
+        calls = {"n": 0}
+
+        def post(*a, **k):
+            calls["n"] += 1
+            return FakeResp(200, {"return_code": 6, "return_msg": "transient"})
+
+        with patch.object(client, "_MIN_INTERVAL", 0), \
+             patch.object(client.httpx, "post", side_effect=post):
+            with self.assertRaises(KiwoomError):
+                client.request("kt00007", "/ep", {})
+        self.assertEqual(calls["n"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
