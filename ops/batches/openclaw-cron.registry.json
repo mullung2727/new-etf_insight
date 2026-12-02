@@ -1139,6 +1139,36 @@
       }
     },
     {
+      "id": "a3f8c1d9-4b2e-4e7a-9f0c-5d6b8a3e1c7f",
+      "name": "rights-dip-loanbuy",
+      "description": "Mon-Fri 15:20 start; rights-dip free-issue rebound loan buys on the existing account broker :8001",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "20 15 * * 1-5",
+        "tz": "Asia/Seoul"
+      },
+      "instructionFile": "ops/batches/rights-dip.md",
+      "timeoutSeconds": 18000,
+      "runNote": "Added 2026-12-03 for PLAN_FREE_LOAN P2 (rebound->free loans).",
+      "windowsTask": {
+        "enabled": true,
+        "taskPath": "\\new-etf_insight\\",
+        "taskName": "rights-dip-loanbuy",
+        "xmlFile": "ops/scheduled-tasks/rights-dip-loanbuy.xml",
+        "runnerScript": "ops/scheduled-tasks/run-rights-dip-loanbuy.ps1",
+        "delivery": {
+          "kind": "discordWebhook",
+          "env": "DISCORD_WEBHOOK_URL"
+        }
+      },
+      "delivery": {
+        "mode": "announce",
+        "channel": "discord",
+        "to": "1513799139715190854"
+      }
+    },
+    {
       "id": "d3695777-98e4-498a-9db5-90b493186b22",
       "name": "rights-dip-verify",
       "description": "Mon-Fri 16:00; rights-dip fill verify (no orders)",

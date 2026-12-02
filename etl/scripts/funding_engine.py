@@ -102,6 +102,21 @@ def ensure(db: Path) -> None:
             "amount INTEGER NOT NULL CHECK(amount > 0), at TEXT NOT NULL, "
             "lender_pnl INTEGER, settled INTEGER NOT NULL DEFAULT 0)"
         )
+        # PLAN_FUNDING_ENGINE P9 D20 — 여러 날 대여 (사용자 승인 건별)
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS term_loans("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "lender TEXT NOT NULL, borrower TEXT NOT NULL, "
+            "ref TEXT NOT NULL, "
+            "principal INTEGER NOT NULL CHECK(principal > 0), "
+            "opened TEXT NOT NULL, closed TEXT, pnl INTEGER, "
+            "status TEXT NOT NULL CHECK(status IN ('open','closed','cancelled')), "
+            "at TEXT NOT NULL)"
+        )
+        con.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_term_loans_open"
+            " ON term_loans(borrower, ref) WHERE status = 'open'"
+        )
 
 
 def add_member(db: Path, strategy: str, joined: str, *,
@@ -454,6 +469,164 @@ def loan_pnl_paid_since(db: Path, strategy: str, since: str) -> int:
                     " WHERE borrower = ? AND settled = 1",
                     (strategy,),
                 ).fetchone()
+    except sqlite3.OperationalError as e:
+        if "no such table" not in str(e):
+            raise
+        return 0
+    return int(row[0])
+
+
+def open_term_loan(db: Path, *, lender: str, borrower: str, ref: str,
+                   principal: int, today: str, at: str) -> int:
+    """여러 날 대여 열기. 같은 (borrower, ref) open 있으면 ValueError."""
+    # PLAN_FUNDING_ENGINE P9
+    if lender == borrower:
+        raise ValueError(f"lender와 borrower가 같음: {lender!r}")
+    if isinstance(principal, bool) or not isinstance(principal, int):
+        raise ValueError(f"principal은 int: {principal!r}")
+    if principal <= 0:
+        raise ValueError(f"principal은 1 이상: {principal!r}")
+    if not ref:
+        raise ValueError("ref가 비어 있음")
+    with connect_rw(db) as con:
+        dup = con.execute(
+            "SELECT 1 FROM term_loans"
+            " WHERE borrower = ? AND ref = ? AND status = 'open'",
+            (borrower, ref),
+        ).fetchone()
+        if dup is not None:
+            raise ValueError(
+                f"이미 열린 대여: borrower={borrower!r} ref={ref!r}")
+        try:
+            cur = con.execute(
+                "INSERT INTO term_loans(lender, borrower, ref, principal,"
+                " opened, status, at) VALUES (?, ?, ?, ?, ?, 'open', ?)",
+                (lender, borrower, ref, principal, today, at),
+            )
+        except sqlite3.IntegrityError:
+            raise ValueError(
+                f"이미 열린 대여: borrower={borrower!r} ref={ref!r}")
+        return cur.lastrowid
+
+
+def close_term_loan(db: Path, loan_id: int, *, pnl: int, today: str) -> None:
+    """여러 날 대여 닫기 (손익은 전부 lender). open 아니면 오류."""
+    # PLAN_FUNDING_ENGINE P9
+    with connect_rw(db) as con:
+        row = con.execute(
+            "SELECT status FROM term_loans WHERE id = ?", (loan_id,)
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"없는 term_loan id: {loan_id!r}")
+        cur = con.execute(
+            "UPDATE term_loans SET status = 'closed', closed = ?, pnl = ?"
+            " WHERE id = ? AND status = 'open'",
+            (today, int(pnl), loan_id),
+        )
+        if cur.rowcount != 1:
+            raise ValueError(f"open 아닌 대여는 못 닫음: id={loan_id} {row[0]}")
+
+
+def cancel_term_loan(db: Path, loan_id: int, *, today: str) -> None:
+    """여러 날 대여 취소 (pnl 0). open 아니면 오류."""
+    # PLAN_FUNDING_ENGINE P9
+    with connect_rw(db) as con:
+        row = con.execute(
+            "SELECT status FROM term_loans WHERE id = ?", (loan_id,)
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"없는 term_loan id: {loan_id!r}")
+        cur = con.execute(
+            "UPDATE term_loans SET status = 'cancelled', closed = ?, pnl = 0"
+            " WHERE id = ? AND status = 'open'",
+            (today, loan_id),
+        )
+        if cur.rowcount != 1:
+            raise ValueError(
+                f"open 아닌 대여는 못 취소함: id={loan_id} {row[0]}")
+
+
+def open_term_loan_for(db: Path, borrower: str, ref: str) -> dict | None:
+    """그 (borrower, ref)의 open 대여 행. 없으면 None."""
+    # PLAN_FUNDING_ENGINE P9
+    if not Path(db).exists():
+        return None
+    try:
+        with connect_ro(db) as con:
+            row = con.execute(
+                "SELECT id, lender, borrower, ref, principal, opened"
+                " FROM term_loans"
+                " WHERE borrower = ? AND ref = ? AND status = 'open'",
+                (borrower, ref),
+            ).fetchone()
+    except sqlite3.OperationalError as e:
+        if "no such table" not in str(e):
+            raise
+        return None
+    if row is None:
+        return None
+    return {"id": row[0], "lender": row[1], "borrower": row[2],
+            "ref": row[3], "principal": int(row[4]), "opened": row[5]}
+
+
+def term_outstanding(db: Path, lender: str) -> int:
+    """lender의 open 대여 원금 합. DB·표 없으면 0."""
+    # PLAN_FUNDING_ENGINE P9
+    if not Path(db).exists():
+        return 0
+    try:
+        with connect_ro(db) as con:
+            row = con.execute(
+                "SELECT COALESCE(SUM(principal), 0) FROM term_loans"
+                " WHERE lender = ? AND status = 'open'",
+                (lender,),
+            ).fetchone()
+    except sqlite3.OperationalError as e:
+        if "no such table" not in str(e):
+            raise
+        return 0
+    return int(row[0])
+
+
+def term_pnl_since(db: Path, lender: str, since: str) -> int:
+    """since 이후(>=) closed 손익 합. since=""면 전부. 없으면 0."""
+    # PLAN_FUNDING_ENGINE P9
+    if not Path(db).exists():
+        return 0
+    try:
+        with connect_ro(db) as con:
+            if since:
+                row = con.execute(
+                    "SELECT COALESCE(SUM(pnl), 0) FROM term_loans"
+                    " WHERE lender = ? AND status = 'closed'"
+                    " AND closed >= ?",
+                    (lender, since),
+                ).fetchone()
+            else:
+                row = con.execute(
+                    "SELECT COALESCE(SUM(pnl), 0) FROM term_loans"
+                    " WHERE lender = ? AND status = 'closed'",
+                    (lender,),
+                ).fetchone()
+    except sqlite3.OperationalError as e:
+        if "no such table" not in str(e):
+            raise
+        return 0
+    return int(row[0])
+
+
+def term_borrowed_outstanding(db: Path, borrower: str) -> int:
+    """borrower 기준 open 대여 원금 합. 없으면 0."""
+    # PLAN_FUNDING_ENGINE P9
+    if not Path(db).exists():
+        return 0
+    try:
+        with connect_ro(db) as con:
+            row = con.execute(
+                "SELECT COALESCE(SUM(principal), 0) FROM term_loans"
+                " WHERE borrower = ? AND status = 'open'",
+                (borrower,),
+            ).fetchone()
     except sqlite3.OperationalError as e:
         if "no such table" not in str(e):
             raise
