@@ -232,8 +232,8 @@
 
 **여러 날 대여 (D20)** — `etl/scripts/funding_engine.py`
 - 표 `term_loans(id INTEGER PK, lender, borrower, ref, principal, opened, closed, pnl, status)` — status `open`/`closed`/`cancelled`, `ref` = 빌린 쪽 포지션 키(문자열)
-- `open_term_loan(db, *, lender, borrower, ref, principal, today) -> id` — 같은 (borrower, ref) open 있으면 ValueError
-- `close_term_loan(db, id, *, pnl, today)` · `cancel_term_loan(db, id)` (open 만)
+- `open_term_loan(db, *, lender, borrower, ref, principal, today, at) -> id` — 같은 (borrower, ref) open 있으면 ValueError
+- `close_term_loan(db, id, *, pnl, today)` · `cancel_term_loan(db, id, *, today)` (open 만)
 - `term_outstanding(db, lender) -> int` (open 원금 합) · `term_pnl_since(db, lender, since) -> int` (closed 손익 합)
 - 빌려주는 쪽 예산 = 기존 − `term_outstanding` + `term_pnl_since` (비공개 되돌림 `ledger.budget` 한 줄)
 - P8 `loans`·`settle_loans` 는 그대로 (부정 테스트로 확인)

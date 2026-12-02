@@ -113,6 +113,10 @@ def ensure(db: Path) -> None:
             "status TEXT NOT NULL CHECK(status IN ('open','closed','cancelled')), "
             "at TEXT NOT NULL)"
         )
+        con.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_term_loans_open"
+            " ON term_loans(borrower, ref) WHERE status = 'open'"
+        )
 
 
 def add_member(db: Path, strategy: str, joined: str, *,
@@ -493,11 +497,15 @@ def open_term_loan(db: Path, *, lender: str, borrower: str, ref: str,
         if dup is not None:
             raise ValueError(
                 f"이미 열린 대여: borrower={borrower!r} ref={ref!r}")
-        cur = con.execute(
-            "INSERT INTO term_loans(lender, borrower, ref, principal,"
-            " opened, status, at) VALUES (?, ?, ?, ?, ?, 'open', ?)",
-            (lender, borrower, ref, principal, today, at),
-        )
+        try:
+            cur = con.execute(
+                "INSERT INTO term_loans(lender, borrower, ref, principal,"
+                " opened, status, at) VALUES (?, ?, ?, ?, ?, 'open', ?)",
+                (lender, borrower, ref, principal, today, at),
+            )
+        except sqlite3.IntegrityError:
+            raise ValueError(
+                f"이미 열린 대여: borrower={borrower!r} ref={ref!r}")
         return cur.lastrowid
 
 
@@ -510,13 +518,13 @@ def close_term_loan(db: Path, loan_id: int, *, pnl: int, today: str) -> None:
         ).fetchone()
         if row is None:
             raise KeyError(f"없는 term_loan id: {loan_id!r}")
-        if row[0] != "open":
-            raise ValueError(f"open 아닌 대여는 못 닫음: id={loan_id} {row[0]}")
-        con.execute(
+        cur = con.execute(
             "UPDATE term_loans SET status = 'closed', closed = ?, pnl = ?"
-            " WHERE id = ?",
+            " WHERE id = ? AND status = 'open'",
             (today, int(pnl), loan_id),
         )
+        if cur.rowcount != 1:
+            raise ValueError(f"open 아닌 대여는 못 닫음: id={loan_id} {row[0]}")
 
 
 def cancel_term_loan(db: Path, loan_id: int, *, today: str) -> None:
@@ -528,14 +536,14 @@ def cancel_term_loan(db: Path, loan_id: int, *, today: str) -> None:
         ).fetchone()
         if row is None:
             raise KeyError(f"없는 term_loan id: {loan_id!r}")
-        if row[0] != "open":
-            raise ValueError(
-                f"open 아닌 대여는 못 취소함: id={loan_id} {row[0]}")
-        con.execute(
+        cur = con.execute(
             "UPDATE term_loans SET status = 'cancelled', closed = ?, pnl = 0"
-            " WHERE id = ?",
+            " WHERE id = ? AND status = 'open'",
             (today, loan_id),
         )
+        if cur.rowcount != 1:
+            raise ValueError(
+                f"open 아닌 대여는 못 취소함: id={loan_id} {row[0]}")
 
 
 def open_term_loan_for(db: Path, borrower: str, ref: str) -> dict | None:

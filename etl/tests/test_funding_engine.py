@@ -1,5 +1,6 @@
 """공용 자금 엔진 원장 테스트 (unittest, 네트워크 없음)."""
 import os
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timedelta
@@ -1337,6 +1338,23 @@ class TermLoanTests(unittest.TestCase):
         self._open()
         with self.assertRaisesRegex(ValueError, "이미 열린 대여"):
             self._open(today="20261203")
+
+    def test_unique_index_blocks_direct_duplicate(self):
+        with connect_rw(self.db) as con:
+            con.execute(
+                "INSERT INTO term_loans(lender, borrower, ref, principal,"
+                " opened, status, at) VALUES (?, ?, ?, ?, ?, 'open', ?)",
+                ("rebound", "rights_dip", "pos1", 1000000,
+                 self.DATE, f"{self.DATE}T090000"),
+            )
+        with connect_rw(self.db) as con:
+            with self.assertRaises(sqlite3.IntegrityError):
+                con.execute(
+                    "INSERT INTO term_loans(lender, borrower, ref, principal,"
+                    " opened, status, at) VALUES (?, ?, ?, ?, ?, 'open', ?)",
+                    ("rebound", "rights_dip", "pos1", 2000000,
+                     self.DATE, f"{self.DATE}T091000"),
+                )
 
     def test_same_ref_after_close_allowed(self):
         lid = self._open()
