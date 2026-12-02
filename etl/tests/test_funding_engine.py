@@ -1302,5 +1302,135 @@ class LendingP8Test(unittest.TestCase):
         self.assertEqual(total_loan, 7000000)
 
 
+class TermLoanTests(unittest.TestCase):
+    """P9 여러 날 대여 — term_loans 장부."""
+    DATE = "20261202"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self._tmp.name) / "funding.sqlite3"
+        fe.ensure(self.db)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _open(self, ref="pos1", principal=1000000, today=None,
+              lender="rebound", borrower="rights_dip"):
+        d = today or self.DATE
+        return fe.open_term_loan(
+            self.db, lender=lender, borrower=borrower, ref=ref,
+            principal=principal, today=d, at=f"{d}T090000")
+
+    def test_open_and_outstanding(self):
+        lid = self._open()
+        self.assertEqual(fe.term_outstanding(self.db, "rebound"), 1000000)
+        self.assertEqual(
+            fe.term_borrowed_outstanding(self.db, "rights_dip"), 1000000)
+        self.assertEqual(fe.open_term_loan_for(self.db, "rights_dip", "pos1"),
+                         {"id": lid, "lender": "rebound",
+                          "borrower": "rights_dip", "ref": "pos1",
+                          "principal": 1000000, "opened": self.DATE})
+        self.assertIsNone(
+            fe.open_term_loan_for(self.db, "rights_dip", "nope"))
+
+    def test_duplicate_open_rejected(self):
+        self._open()
+        with self.assertRaisesRegex(ValueError, "이미 열린 대여"):
+            self._open(today="20261203")
+
+    def test_same_ref_after_close_allowed(self):
+        lid = self._open()
+        fe.close_term_loan(self.db, lid, pnl=1000, today="20261205")
+        lid2 = self._open(today="20261206")
+        self.assertNotEqual(lid, lid2)
+        self.assertEqual(fe.term_outstanding(self.db, "rebound"), 1000000)
+
+    def test_close_moves_pnl(self):
+        lid = self._open(today="20261202")
+        fe.close_term_loan(self.db, lid, pnl=50000, today="20261210")
+        self.assertEqual(fe.term_outstanding(self.db, "rebound"), 0)
+        self.assertEqual(
+            fe.term_borrowed_outstanding(self.db, "rights_dip"), 0)
+        self.assertEqual(
+            fe.term_pnl_since(self.db, "rebound", "20261201"), 50000)
+        self.assertEqual(fe.term_pnl_since(self.db, "rebound", ""), 50000)
+        self.assertEqual(
+            fe.term_pnl_since(self.db, "rebound", "20261211"), 0)
+
+    def test_cancel(self):
+        lid = self._open()
+        fe.cancel_term_loan(self.db, lid, today="20261205")
+        self.assertEqual(fe.term_outstanding(self.db, "rebound"), 0)
+        self.assertEqual(fe.term_pnl_since(self.db, "rebound", ""), 0)
+        with connect_ro(self.db) as con:
+            row = con.execute(
+                "SELECT status, closed, pnl FROM term_loans WHERE id = ?",
+                (lid,),
+            ).fetchone()
+        self.assertEqual(tuple(row), ("cancelled", "20261205", 0))
+
+    def test_close_or_cancel_non_open_rejected(self):
+        lid = self._open(ref="c1")
+        fe.close_term_loan(self.db, lid, pnl=0, today="20261205")
+        with self.assertRaises(ValueError):
+            fe.cancel_term_loan(self.db, lid, today="20261206")
+        lid2 = self._open(ref="c2")
+        fe.cancel_term_loan(self.db, lid2, today="20261205")
+        with self.assertRaises(ValueError):
+            fe.close_term_loan(self.db, lid2, pnl=0, today="20261206")
+        with self.assertRaises(KeyError):
+            fe.close_term_loan(self.db, 999999, pnl=0, today="20261206")
+        with self.assertRaises(KeyError):
+            fe.cancel_term_loan(self.db, 999999, today="20261206")
+
+    def test_invalid_open_rejected(self):
+        for bad in (0, -1, True):
+            with self.assertRaises(ValueError, msg=f"principal={bad!r}"):
+                self._open(principal=bad)
+        with self.assertRaises(ValueError):
+            self._open(lender="a", borrower="a")
+        with self.assertRaises(ValueError):
+            self._open(ref="")
+
+    def test_missing_db_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "nope.sqlite3"
+            self.assertEqual(fe.term_outstanding(missing, "rebound"), 0)
+            self.assertEqual(fe.term_pnl_since(missing, "rebound", ""), 0)
+            self.assertEqual(
+                fe.term_pnl_since(missing, "rebound", "20261201"), 0)
+            self.assertEqual(
+                fe.term_borrowed_outstanding(missing, "rights_dip"), 0)
+            self.assertIsNone(
+                fe.open_term_loan_for(missing, "rights_dip", "pos1"))
+
+    def test_p8_settle_unchanged(self):
+        def _add_loan(db):
+            with connect_rw(db) as con:
+                con.execute(
+                    "INSERT INTO loans(date, lender, borrower, amount, at)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (self.DATE, "lender", "borrower", 1000000,
+                     f"{self.DATE}T090000"),
+                )
+        with tempfile.TemporaryDirectory() as tmp:
+            db2 = Path(tmp) / "funding.sqlite3"
+            fe.ensure(db2)
+            _add_loan(self.db)
+            _add_loan(db2)
+            lid = self._open(lender="lender", borrower="borrower",
+                             principal=5000000)
+            res = fe.settle_loans(self.db, "borrower", self.DATE,
+                                  borrower_pnl=10000, deployed=1000000)
+            res2 = fe.settle_loans(db2, "borrower", self.DATE,
+                                   borrower_pnl=10000, deployed=1000000)
+            self.assertEqual(len(res), 1)
+            self.assertEqual(res[0]["lender_pnl"], res2[0]["lender_pnl"])
+            row = fe.open_term_loan_for(self.db, "borrower", "pos1")
+            self.assertEqual(row["id"], lid)
+            self.assertEqual(
+                fe.term_outstanding(self.db, "lender"), 5000000)
+
+
 if __name__ == "__main__":
     unittest.main()
