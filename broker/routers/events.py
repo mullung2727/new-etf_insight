@@ -1,5 +1,6 @@
-# 채널 필터: ch 생략 = system,00 (브라우저 layout). 호가 수집기는 ?ch=0D,system.
+# 채널 필터: ch 생략 = system,00 (브라우저 layout). 호가 수집기는 ?ch=0D,system. 전략 워커는 ?ch=0B,system.
 # 0D 는 초당 수십 건이라 기본 스트림에 섞지 않는다(SPEC_ORDERBOOK_SNAPSHOT_RECORDER §6).
+# 0B 도 기본 스트림에 섞지 않는다. 명시 요청(?ch=0B)일 때만 보낸다.
 
 from __future__ import annotations
 
@@ -13,7 +14,7 @@ from kiwoom.ws.event_bus import bus
 
 router = APIRouter(tags=['events'])
 
-ALLOWED_CHANNELS = ("system", "00", "0D")
+ALLOWED_CHANNELS = ("system", "00", "0D", "0B")
 DEFAULT_CHANNELS = ("system", "00")
 QUEUE_MAX = 2000  # SSE 연결당 큐 상한. 넘치면 bus 가 버리고 채널별로 센다.
 
