@@ -163,6 +163,10 @@ class KiwoomWSManager:
                         self._orderbook.clear()
                         if exc.status != 502:     # 504/503 은 세션이 이미 닫혔다 → 0D 없이 다음 세션에서 재시도
                             return
+                    except asyncio.CancelledError:
+                        logger.warning(f"0D restore cancelled, dropping {sorted(self._orderbook)}")
+                        self._orderbook.clear()
+                        raise
                 if self._trade:
                     try:
                         await self._request(_trade_frame(tr.WS_REG, list(self._trade)),
@@ -172,6 +176,10 @@ class KiwoomWSManager:
                         self._trade.clear()
                         if exc.status != 502:     # 504/503 은 세션이 이미 닫혔다 → 0B 없이 다음 세션에서 재시도
                             return
+                    except asyncio.CancelledError:
+                        logger.warning(f"0B restore cancelled, dropping {sorted(self._trade)}")
+                        self._trade.clear()
+                        raise
                 self._ready = True
             bus.publish("system", {"type": "connected"})
             logger.info(f"WS connected and subscribed (0D {len(self._orderbook)} 0B {len(self._trade)})")
