@@ -30,6 +30,7 @@ _KST = timezone(timedelta(hours=9))
 # Channels to subscribe on every (re)connect.
 _SUBSCRIBE_TYPES = [tr.RT_FILL]
 _ORDERBOOK_GROUP = "2"  # 호가 수집기 소유. 00 은 group 1 이라 서로 해제하지 않는다.
+_TRADE_GROUP = "3"  # 체결 감시 소유. 00 group 1·0D group 2 와 분리해 서로 해제하지 않는다.
 
 
 class ControlError(Exception):
@@ -48,6 +49,14 @@ def _orderbook_frame(trnm: str, codes: list[str]) -> dict:
     return frame
 
 
+def _trade_frame(trnm: str, codes: list[str]) -> dict:
+    frame = {"trnm": trnm, "grp_no": _TRADE_GROUP}
+    if trnm == tr.WS_REG:
+        frame["refresh"] = "1"  # 1 = 기존 등록 유지. REMOVE 에는 넣지 않는다.
+    frame["data"] = [{"item": sorted(codes), "type": [tr.RT_TRADE]}]
+    return frame
+
+
 class KiwoomWSManager:
     """Owns the background task that keeps the Kiwoom realtime feed flowing."""
 
@@ -56,10 +65,11 @@ class KiwoomWSManager:
         self._running = False
         self._task: asyncio.Task | None = None
         self._ws = None                      # 현재 세션 소켓. 세션 밖이면 None
-        self._ready = False                  # 로그인 + 00/0D 복구 완료
+        self._ready = False                  # 로그인 + 00/0D/0B 복구 완료
         self._ctl_lock = asyncio.Lock()      # REG/REMOVE 는 ACK 에 요청 식별자가 없어 한 번에 하나
         self._pending: tuple[str, asyncio.Future] | None = None
         self._orderbook: set[str] = set()    # ACK 받은 0D 종목 (재접속 때 복구 대상)
+        self._trade: set[str] = set()        # ACK 받은 0B 종목 (재접속 때 복구 대상)
         self._login_task: asyncio.Task | None = None
 
     def _config(self) -> Config:
@@ -134,9 +144,9 @@ class KiwoomWSManager:
                 self._on_session_end()
 
     async def _after_login(self, ws) -> None:
-        """00 과 확정 0D 목록을 복구한 뒤에 connected 를 알린다.
+        """00 과 확정 0D·0B 목록을 복구한 뒤에 connected 를 알린다.
 
-        00 등록 실패는 세션을 끊는다. 0D 복구 실패는 체결 연결을 끊지 않도록 0D 목록만 버린다 —
+        00 등록 실패는 세션을 끊는다. 0D·0B 복구 실패는 체결 연결을 끊지 않도록 해당 목록만 버린다 —
         그대로 두면 재접속마다 같은 거부가 반복돼 00 까지 계속 끊긴다. 재등록은 connected 를 받은
         수집기가 POST 로 한다.
         """
@@ -151,11 +161,20 @@ class KiwoomWSManager:
                     except ControlError as exc:
                         logger.warning(f"0D restore failed, dropping {sorted(self._orderbook)}: {exc.detail}")
                         self._orderbook.clear()
-                        if exc.status != 502:     # 504/503 은 세션이 이미 닫혔다 → 다음 세션은 00 만
+                        if exc.status != 502:     # 504/503 은 세션이 이미 닫혔다 → 0D 없이 다음 세션에서 재시도
+                            return
+                if self._trade:
+                    try:
+                        await self._request(_trade_frame(tr.WS_REG, list(self._trade)),
+                                            "REG 0B restore")
+                    except ControlError as exc:
+                        logger.warning(f"0B restore failed, dropping {sorted(self._trade)}: {exc.detail}")
+                        self._trade.clear()
+                        if exc.status != 502:     # 504/503 은 세션이 이미 닫혔다 → 0B 없이 다음 세션에서 재시도
                             return
                 self._ready = True
             bus.publish("system", {"type": "connected"})
-            logger.info(f"WS connected and subscribed (0D {len(self._orderbook)})")
+            logger.info(f"WS connected and subscribed (0D {len(self._orderbook)} 0B {len(self._trade)})")
         except ControlError as exc:
             logger.warning(f"WS subscribe failed, reconnecting: {exc.detail}")
             await ws.close()
@@ -226,6 +245,35 @@ class KiwoomWSManager:
             # ponytail: 미연결이면 서버 등록이 이미 없으니 목록만 비운다(재접속 때 되살리지 않게).
             self._orderbook.clear()
             return self.orderbook_status()
+
+    def trade_status(self) -> dict:
+        return {"connected": self._ready, "venue": "KRX", "codes": sorted(self._trade)}
+
+    async def add_trade(self, codes: list[str]) -> dict:
+        """0B 추가 등록(멱등). ACK 성공한 신규 종목만 확정 목록에 합친다."""
+        async with self._ctl_lock:
+            if not self._ready:
+                raise ControlError(503, "REG 0B: websocket not connected")
+            new = sorted(set(codes) - self._trade)
+            if new:
+                await self._request(_trade_frame(tr.WS_REG, new), "REG 0B")
+                self._trade.update(new)
+            return self.trade_status()
+
+    async def remove_trade(self) -> dict:
+        """group 3 의 0B 전부 해제. 00(group 1)·0D(group 2)는 건드리지 않는다."""
+        async with self._ctl_lock:
+            if self._trade and self._ready:
+                try:
+                    await self._request(_trade_frame(tr.WS_REMOVE, list(self._trade)),
+                                        "REMOVE 0B")
+                except ControlError as exc:
+                    if exc.status != 502:     # 세션이 끊겼으면 서버 등록도 사라졌다. 502 = 아직 등록됨
+                        self._trade.clear()
+                    raise
+            # ponytail: 미연결이면 서버 등록이 이미 없으니 목록만 비운다(재접속 때 되살리지 않게).
+            self._trade.clear()
+            return self.trade_status()
 
     def _on_real(self, msg: dict) -> None:
         """REAL 프레임 수신 즉시 KST ms 시각을 찍어 각 payload 에 넣고 발행한다.
