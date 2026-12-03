@@ -200,6 +200,33 @@ class TestReconnect(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(ws2.sent), 1)
         self.assertTrue(m.trade_status()["connected"])
 
+    async def test_0b_restore_cancelled_drops_list_and_propagates(self):
+        m, ws = KiwoomWSManager(), FakeWS()
+        m._ws, m._trade = ws, {"005930"}
+        task = asyncio.create_task(m._after_login(ws))
+        await ack_nth(m, ws, 1, OK)
+        while len(ws.sent) < 2:
+            await asyncio.sleep(0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(m._trade, set())
+        self.assertEqual(ws.sent[0]["grp_no"], "1")   # 00 은 이미 보냄
+        self.assertEqual(ws.sent[1]["grp_no"], "3")   # 0B 복구 중 취소됨
+
+    async def test_0d_restore_cancelled_drops_orderbook_only(self):
+        m, ws = KiwoomWSManager(), FakeWS()
+        m._ws, m._orderbook, m._trade = ws, {"000660"}, {"005930"}
+        task = asyncio.create_task(m._after_login(ws))
+        await ack_nth(m, ws, 1, OK)
+        while len(ws.sent) < 2:
+            await asyncio.sleep(0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(m._orderbook, set())
+        self.assertEqual(m._trade, {"005930"})   # 0B 복구까지 가지 않았으니 그대로
+
     async def test_failed_00_registration_closes_without_connected(self):
         m, ws = KiwoomWSManager(), FakeWS()
         m._ws, m._trade = ws, {"005930"}
