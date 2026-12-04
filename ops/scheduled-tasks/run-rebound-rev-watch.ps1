@@ -17,7 +17,7 @@ $env:PYTHONPATH = ".."
 $ErrorActionPreference = "Continue"
 & ".venv\Scripts\python.exe" -m research.private.intraday_rebound.live.rev_watch `
   "--broker-url" "http://localhost:8001" `
-  *> (Join-Path $logDir "rebound-rev-watch-$date.log")
+  *>> (Join-Path $logDir "rebound-rev-watch-$date.log")
 $code = $LASTEXITCODE
 $ErrorActionPreference = "Stop"
 
