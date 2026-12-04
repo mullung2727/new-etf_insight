@@ -276,8 +276,10 @@ class SlotsTest(unittest.TestCase):
         eng.state.update_px("111111", 5000)
         eng.step(_at(13, 5))
         self.assertEqual(eng._sent, {norm("B_111111"): _at(13, 5)})
+        self.assertEqual(eng._sent_info, {norm("B_111111"): ("111111", "A")})
         eng.step(_at(13, 6, 10))  # 70초 뒤 refresh, ub·bf 모두 없음
         self.assertEqual(eng._sent, {})
+        self.assertEqual(eng._sent_info, {})
 
 
 class DoneTest(unittest.TestCase):
@@ -337,6 +339,108 @@ class SummarizeTagTest(unittest.TestCase):
             stats = eng.run()
         self.assertTrue(eng.done)
         self.assertIs(stats, eng.stats)
+
+
+class ExceptCloseTest(unittest.TestCase):
+    def test_refresh_fail_exception_notifies_cannot_close(self):
+        notified = []
+        io = FakeIO()
+        io.bf = io.sf = io.ub = io.us = io.trad = None  # refresh 계속 실패
+        policies = {"A": _pol(tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111")], policies, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        notify=notified.append)
+        with patch.object(we, "sse_loop", lambda *a, **k: None):
+            with patch.object(we.Engine, "step", side_effect=RuntimeError("boom")):
+                stats = eng.run()
+        self.assertEqual(stats["fatal"], "RuntimeError('boom')")
+        self.assertEqual([c for c in io.calls if c[0] == "sell"], [])  # 정리 안 돎
+        self.assertEqual(len(notified), 1)
+        self.assertIn("정리 못 함", notified[0])
+        self.assertIn("수동 확인 필요", notified[0])
+
+
+class RefreshFailQuitTest(unittest.TestCase):
+    def test_5min_fail_after_finish_warns_once_and_done(self):
+        notified = []
+        io = FakeIO()
+        io.bf = io.sf = io.ub = io.us = io.trad = None
+        n = [0]
+        orig_fills = io.fills
+
+        def counting(side):
+            n[0] += 1
+            return orig_fills(side)
+
+        io.fills = counting
+        policies = {"A": _pol()}
+        eng = we.Engine(E, URL, [_cand("111111")], policies, io,
+                        FakeClock(_at(13, 50)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        notify=notified.append)
+        eng.step(_at(13, 50))  # 실패 1회 (연속 시작)
+        self.assertFalse(eng.done)
+        self.assertEqual(n[0], 2)
+        eng.state.set_poke()
+        eng.step(_at(13, 50, 10))  # poke 여도 간격 지킴 — 재조회 없음
+        self.assertEqual(n[0], 2)
+        self.assertFalse(eng.done)
+        eng.step(_at(13, 55))  # 300초 연속 실패 — 경고 1회 + done
+        self.assertTrue(eng.done)
+        self.assertEqual(len(notified), 1)
+        self.assertIn("⚠", notified[0])
+        self.assertTrue(any("5분" in e for e in eng.stats["errors"]))
+
+
+class CloseWheelNewFillTest(unittest.TestCase):
+    def test_new_fill_on_close_wheel_skips_tp_markets_once(self):
+        io = FakeIO(rows=[_row("111111", q1=50)],
+                    bf={"B_111111": {"qty": 50, "price": 8000}},
+                    trad={"111111": 50})
+        policies = {"A": _pol(tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111", qty=50)], policies, io,
+                        FakeClock(_at(13, 45)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.step(_at(13, 45))
+        sells = [c for c in io.calls if c[0] == "sell"]
+        self.assertEqual(sells, [("sell", "111111", 50, None)])  # 익절 지정가 없이 시장가 1번
+        eng.step(_at(13, 46))  # 다음 바퀴 — 이중 매도 없음
+        self.assertEqual([c for c in io.calls if c[0] == "sell"], sells)
+
+
+class BuyDeadlineTest(unittest.TestCase):
+    def test_touch_after_cancel_before_end_no_order(self):
+        io = FakeIO()
+        policies = {"A": _pol(end="14:00:00", cancel_unfilled_at="13:15:00")}
+        eng = we.Engine(E, URL, [_cand("111111")], policies, io,
+                        FakeClock(_at(13, 16)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        eng.step(_at(13, 16))
+        self.assertEqual([c for c in io.calls if c[0] == "buy"], [])
+        self.assertNotIn("111111", eng.watching)
+
+
+class SentCancelTest(unittest.TestCase):
+    def test_buy_then_cancel_before_ub_lists_it(self):
+        io = FakeIO()
+        policies = {"A": _pol(end="14:00:00", cancel_unfilled_at="13:15:00")}
+        eng = we.Engine(E, URL, [_cand("111111")], policies, io,
+                        FakeClock(_at(13, 14, 50)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        eng.step(_at(13, 14, 50))  # 매수 → _sent 에만, ub 미갱신
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 5000)])
+        self.assertNotIn(norm("B_111111"), io.ub)
+        eng.step(_at(13, 15))  # cancel_unfilled_at — _sent 주문도 취소 대상
+        cancels = [c for c in io.calls if c[0] == "cancel"]
+        self.assertEqual(len(cancels), 1)
+        self.assertEqual(cancels[0][2], "111111")
+        self.assertEqual(eng._sent, {})
+        self.assertEqual(eng._sent_info, {})
+        self.assertEqual(io.day_rows()[0]["st1"], "cancelled")
 
 
 if __name__ == "__main__":
