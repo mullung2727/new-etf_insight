@@ -528,7 +528,7 @@ class PendingCancelTest(unittest.TestCase):
             self.assertEqual(io.day_rows()[0]["st1"], "submitted")
             self.assertEqual(len(eng.stats["errors"]), 1)
             self.assertFalse(eng.done)
-            eng.step(_at(13, 15, 10))  # 재시도 성공 → cancelled, done
+            eng.step(_at(13, 15, 31))  # 새 조회 바퀴에 재시도 성공 → cancelled, done
             self.assertEqual(eng._pending_cancel, {})
             self.assertEqual(io.day_rows()[0]["st1"], "cancelled")
             self.assertEqual(len(eng.stats["errors"]), 1)
@@ -586,6 +586,96 @@ class CloseTpSoldZeroTest(unittest.TestCase):
         sells2 = [c for c in io.calls if c[0] == "sell"]
         self.assertEqual(sells2[-1], ("sell", "111111", 50, None))
         self.assertEqual(eng.tp_sold.get("111111"), 50)
+
+
+class BuyDeadlineRecheckTest(unittest.TestCase):
+    def test_clock_past_deadline_after_pre_buy_no_order(self):
+        clk = FakeClock(_at(13, 29, 50))
+        io = FakeIO()
+
+        def pre_buy(c, now):
+            clk.set(_at(13, 30, 1))  # 같은 바퀴 안에서 마감 넘김
+            return True, None, False
+
+        policies = {"A": _pol(end="13:30:00", pre_buy=pre_buy)}
+        eng = we.Engine(E, URL, [_cand("111111")], policies, io, clk,
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        eng.step(_at(13, 29, 50))
+        self.assertEqual([c for c in io.calls if c[0] == "buy"], [])
+        self.assertNotIn("111111", eng.watching)
+        self.assertNotIn("111111", eng.ordered)
+        self.assertEqual(eng.stats["ordered"], [])
+
+
+class RetryFreshOnlyTest(unittest.TestCase):
+    def test_cache_wheel_no_cancel_retry(self):
+        io = FakeIO(rows=[_row("111111", ord1="U1", q1=10)],
+                    ub={"U1": {"ticker": "111111", "oso_qty": 10}})
+        policies = {"A": _pol()}
+        eng = we.Engine(E, URL, [], policies, io,
+                        FakeClock(_at(13, 15)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng._pending_cancel[norm("U1")] = ("U1", "111111")
+        with patch.object(we.chase_engine, "cancel_confirmed",
+                          side_effect=[False, True]) as cc:
+            eng.step(_at(13, 15))  # 새 조회 → 재시도했으나 미확인, 대기 유지
+            self.assertEqual(cc.call_count, 1)
+            self.assertIn(norm("U1"), eng._pending_cancel)
+            eng.step(_at(13, 15, 10))  # 캐시 바퀴 → 재호출 없음
+            self.assertEqual(cc.call_count, 1)
+            self.assertIn(norm("U1"), eng._pending_cancel)
+            eng.step(_at(13, 15, 31))  # 새 조회 → 재시도 성공
+            self.assertEqual(cc.call_count, 2)
+            self.assertEqual(eng._pending_cancel, {})
+            self.assertEqual(io.day_rows()[0]["st1"], "cancelled")
+
+
+class RetryCancelFillRecheckTest(unittest.TestCase):
+    def test_retry_ok_new_fill_no_cancel_tp_sells(self):
+        io = FakeIO(rows=[_row("111111", ord1="U1", q1=10)],
+                    ub={"U1": {"ticker": "111111", "oso_qty": 10}},
+                    trad={"111111": 10})
+        policies = {"A": _pol(tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [], policies, io,
+                        FakeClock(_at(13, 15)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng._pending_cancel[norm("U1")] = ("U1", "111111")
+        bf_new = {"U1": {"qty": 10, "price": 8000}}
+        with patch.object(io, "fills", side_effect=[{}, {}, bf_new]):
+            with patch.object(we.chase_engine, "cancel_confirmed",
+                              return_value=True):
+                eng.step(_at(13, 15))
+        self.assertEqual(eng._pending_cancel, {})
+        self.assertFalse(eng._need_fill_recheck)
+        r = io.day_rows()[0]
+        self.assertNotEqual(r["st1"], "cancelled")
+        self.assertEqual((r["st1"], r["fq1"]), ("filled", 10))
+        sells = [c for c in io.calls if c[0] == "sell"]
+        self.assertEqual(sells, [("sell", "111111", 10, 8320)])
+
+    def test_retry_ok_fills_none_defers_until_next_refresh(self):
+        io = FakeIO(rows=[_row("111111", ord1="U1", q1=10)],
+                    ub={"U1": {"ticker": "111111", "oso_qty": 10}})
+        policies = {"A": _pol()}
+        eng = we.Engine(E, URL, [], policies, io,
+                        FakeClock(_at(13, 15)),
+                        max_slots=5, finish_at="13:15:00", tp_price=_tp)
+        eng._pending_cancel[norm("U1")] = ("U1", "111111")
+        with patch.object(we.chase_engine, "cancel_confirmed",
+                          return_value=True) as cc:
+            with patch.object(io, "fills", side_effect=[{}, {}, None]):
+                eng.step(_at(13, 15))
+            self.assertEqual(cc.call_count, 1)
+            self.assertTrue(eng._need_fill_recheck)
+            self.assertEqual(eng._pending_cancel, {})
+            self.assertEqual(io.day_rows()[0]["st1"], "submitted")  # st1 손대지 않음
+            self.assertFalse(eng.done)
+            eng.step(_at(13, 15, 31))  # 다음 새 조회에서 정리
+            self.assertEqual(cc.call_count, 1)  # 같은 취소 다시 안 보냄
+            self.assertFalse(eng._need_fill_recheck)
+            self.assertEqual(io.day_rows()[0]["st1"], "cancelled")
+            self.assertTrue(eng.done)
 
 
 if __name__ == "__main__":
