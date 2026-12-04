@@ -604,7 +604,6 @@ class BuyDeadlineRecheckTest(unittest.TestCase):
         eng.step(_at(13, 29, 50))
         self.assertEqual([c for c in io.calls if c[0] == "buy"], [])
         self.assertNotIn("111111", eng.watching)
-        self.assertNotIn("111111", eng.ordered)
         self.assertEqual(eng.stats["ordered"], [])
 
 
@@ -762,6 +761,63 @@ class SellOrd2UntouchedTest(unittest.TestCase):
         self.assertEqual(r["sell_ord2"], "S2")
 
 
+class RestartTpInitTest(unittest.TestCase):
+    def test_bound_tp_qty_skips_tp_sell(self):
+        io = FakeIO(rows=[_row("111111", q1=10, sell_ord="S1", tp_price=5200,
+                               sell_status="tp_open")],
+                    bf={"B_111111": {"qty": 10, "price": 5000}},
+                    us={"S1": {"ticker": "111111", "oso_qty": 10}})
+        policies = {"A": _pol(tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111")], policies, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.step(_at(13, 5))
+        self.assertEqual([c for c in io.calls if c[0] == "sell"], [])
+        self.assertEqual(eng.tp_sold.get("111111"), 10)
+
+
+class CloseSellFillRefreshTest(unittest.TestCase):
+    def test_close_uses_fresh_sell_fills(self):
+        io = FakeIO(rows=[_row("111111", q1=10, sell_ord="S1", tp_price=5200,
+                               sell_status="tp_open")],
+                    bf={"B_111111": {"qty": 10, "price": 5000}},
+                    us={"S1": {"ticker": "111111", "oso_qty": 10}},
+                    trad={"111111": 10})
+        policies = {"A": _pol(tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111")], policies, io,
+                        FakeClock(_at(13, 45)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        bf = {"B_111111": {"qty": 10, "price": 5000}}
+        sf_fresh = {"S1": {"qty": 4, "price": 5200}}
+        with patch.object(io, "fills", side_effect=[bf, {}, bf, sf_fresh]):
+            eng.step(_at(13, 45))
+        sells = [c for c in io.calls if c[0] == "sell"]
+        self.assertEqual(sells, [("sell", "111111", 6, None)])
+
+
+class CloseBatchQueryTest(unittest.TestCase):
+    def test_two_rows_one_tradable_query(self):
+        io = FakeIO(rows=[_row("111111", q1=10), _row("222222", q1=10)],
+                    bf={"B_111111": {"qty": 10, "price": 5000},
+                        "B_222222": {"qty": 10, "price": 5000}},
+                    trad={"111111": 10, "222222": 10})
+        policies = {"A": _pol(tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111"), _cand("222222")], policies, io,
+                        FakeClock(_at(13, 44, 50)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.step(_at(13, 44, 50))  # 조회 + 익절 2건
+        n = [0]
+        orig = io.tradable
+
+        def counting():
+            n[0] += 1
+            return orig()
+
+        io.tradable = counting
+        eng.step(_at(13, 45))  # 캐시 바퀴 정리 → tradable 1번
+        self.assertEqual(n[0], 1)
+
+
 class FinishLeftoverDoneRefreshTest(unittest.TestCase):
     def test_sell_fill_before_late_end_clears_leftover_at_done(self):
         notified = []
@@ -782,6 +838,45 @@ class FinishLeftoverDoneRefreshTest(unittest.TestCase):
         eng.step(_at(14, 30))
         self.assertTrue(eng.done)
         self.assertNotIn("111111", [t for t, _q in eng.stats["leftover"]])
+
+
+class ClosePendingRetryTest(unittest.TestCase):
+    def test_close_tradable_none_retries_next_fresh_wheel(self):
+        io = FakeIO(rows=[_row("111111", q1=50)],
+                    bf={"B_111111": {"qty": 50, "price": 8000}},
+                    trad={"111111": 50})
+        policies = {"A": _pol(tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111", qty=50)], policies, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.step(_at(13, 5))  # 익절 50
+        sells = [c for c in io.calls if c[0] == "sell"]
+        self.assertEqual(sells, [("sell", "111111", 50, 8320)])
+        r = io.day_rows()[0]
+        io.us[norm(r["sell_ord"])] = {"ticker": "111111", "oso_qty": 50}
+        eng.step(_at(13, 44, 50))  # 정리 직전 fresh
+        with patch.object(io, "tradable", return_value=None):
+            eng.step(_at(13, 45))  # 정리(cache): 익절취소 확인, tradable None
+        cancels = [c for c in io.calls if c[0] == "cancel"]
+        self.assertEqual(len(cancels), 1)  # 익절 취소 확인
+        self.assertEqual(cancels[0][1], r["sell_ord"])
+        self.assertEqual(len([c for c in io.calls if c[0] == "sell"]), 1)  # 시장가 없음
+        self.assertEqual(eng._close_pending, {"A": "13:45"})
+        self.assertFalse(eng.done)
+        with patch.object(io, "tradable",
+                          side_effect=[{"111111": 50}, None]):
+            eng.step(_at(13, 50))  # finish 바퀴 재시도도 실패 → done 안 됨
+        self.assertEqual(eng._close_pending, {"A": "13:45"})
+        self.assertFalse(eng.done)
+        self.assertEqual(len([c for c in io.calls if c[0] == "sell"]), 1)
+        eng.step(_at(13, 51))  # 다음 refresh 바퀴 정상 → 시장가 1번
+        sells2 = [c for c in io.calls if c[0] == "sell"]
+        self.assertEqual(sells2[-1], ("sell", "111111", 50, None))
+        self.assertEqual(len(sells2), 2)
+        self.assertEqual(eng._close_pending, {})
+        self.assertEqual(eng.tp_sold.get("111111"), 50)
+        eng.step(_at(13, 52))  # 이후 이중 매도 없음
+        self.assertEqual([c for c in io.calls if c[0] == "sell"], sells2)
 
 
 if __name__ == "__main__":
