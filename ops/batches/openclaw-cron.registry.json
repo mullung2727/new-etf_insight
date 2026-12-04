@@ -632,6 +632,36 @@
       }
     },
     {
+      "id": "60e815cc-f174-4760-a931-27bf0cb4f002",
+      "name": "rebound-rev-watch",
+      "description": "Mon-Fri 08:40 start; rebound private-strategy intraday watch worker on the existing account broker :8001 (candidates, realtime 0B watch in the morning session, exits by mid-morning)",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "40 8 * * 1-5",
+        "tz": "Asia/Seoul"
+      },
+      "instructionFile": "ops/batches/rebound-rev-watch.md",
+      "timeoutSeconds": 7200,
+      "runNote": "Windows Task Scheduler is authoritative. Live orders from the start (user decision 2026-12-03).",
+      "windowsTask": {
+        "enabled": true,
+        "taskPath": "\\new-etf_insight\\",
+        "taskName": "rebound-rev-watch",
+        "xmlFile": "ops/scheduled-tasks/rebound-rev-watch.xml",
+        "runnerScript": "ops/scheduled-tasks/run-rebound-rev-watch.ps1",
+        "delivery": {
+          "kind": "discordWebhook",
+          "env": "DISCORD_WEBHOOK_URL"
+        }
+      },
+      "delivery": {
+        "mode": "announce",
+        "channel": "discord",
+        "to": "1513799139715190854"
+      }
+    },
+    {
       "id": "c7a41d50-bc7b-4e76-a0dc-196e851356b7",
       "name": "rebound-exit",
       "description": "Mon-Fri 09:00 start; rebound private-strategy exit worker 09:00-15:31 on the existing account broker :8001",
