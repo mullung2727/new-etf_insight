@@ -267,6 +267,9 @@ class Engine:
         self._sent: dict[str, datetime] = {}  # 낸 매수 ord1(정규화) → 낸 시각. ub 갱신 사이 자리 셈·취소용
         self._sent_info: dict[str, tuple[str, str, str]] = {}  # 낸 매수 ord1(정규화) → (ticker, src, 원래 broker 주문번호)
         self._pending_cancel: dict[str, tuple[str, str]] = {}  # 미확인 매수 취소 재시도 대기 — 정규번호 → (원래번호, ticker)
+        self._fresh = False  # 이번 바퀴 _refresh 가 broker 를 실제 조회했는지 (캐시 통과면 False)
+        self._need_fill_recheck = False  # 취소 확인 뒤 fills 재조회 실패 → 다음 _refresh 성공 때 st1 정리
+        self._fill_recheck: dict[str, tuple[str, str]] = {}  # 체결 재확인 대기 — 정규번호 → (원래번호, ticker)
         self._src_n = {s: 0 for s in self._policies}  # src 별 낸 주문 수 (성공분)
         probe = clock.now()
         self._start_dt = {s: _at(E, p.start, probe) for s, p in self._policies.items()}
@@ -379,7 +382,8 @@ class Engine:
             return
         if not self._refresh(now):
             return
-        self._retry_cancels()
+        if self._fresh:
+            self._retry_cancels()
         rows = self._io.day_rows()
         ub_eff = dict(self.ub or {})
         for no in self._sent:
@@ -408,7 +412,7 @@ class Engine:
         if now >= self._finish_dt and not self.finished_leftover:
             self.finished_leftover = True
             self._finish_leftover()
-        if now >= self._finish_dt and not self._pending_cancel:
+        if now >= self._finish_dt and not self._pending_cancel and not self._need_fill_recheck:
             late = {(self.cands.get(t) or {}).get("src") for t in self.watching}
             late = {s for s in late if s in self._end_dt and self._end_dt[s] > self._finish_dt}
             if not late or all(now >= self._end_dt[s] for s in late):
@@ -420,6 +424,7 @@ class Engine:
         실패 후에도 다음 재시도까지 FILL_INTERVAL_S 간격 (poke 여도 지킴).
         finish_at 이후 5분 연속 실패면 경고 1회 + done 으로 끝낸다."""
         poke = self.state.take_poke()
+        self._fresh = False
         if (self._refresh_fail_at is not None
                 and (now - self._refresh_fail_at).total_seconds() < FILL_INTERVAL_S):
             return False
@@ -449,7 +454,13 @@ class Engine:
         self.last_fill_check = now
         self._refresh_fail_at = None
         self._refresh_fail_since = None
+        if self._need_fill_recheck:
+            for _nno, (_orig, _t) in list(self._fill_recheck.items()):
+                self._buy_cancel_ok(_orig, _t)
+            self._fill_recheck.clear()
+            self._need_fill_recheck = False
         self._prune_sent(now)
+        self._fresh = True
         return True
 
     def _prune_sent(self, now: datetime) -> None:
@@ -527,7 +538,13 @@ class Engine:
                   flush=True)
             if ok:
                 del self._pending_cancel[nno]
-                self._buy_cancel_ok(orig, t)
+                bf_fresh = self._io.fills("buy")
+                if bf_fresh is None:
+                    self._need_fill_recheck = True
+                    self._fill_recheck[nno] = (orig, t)
+                else:
+                    self.bf = bf_fresh
+                    self._buy_cancel_ok(orig, t)
 
     def _on_slots_full(self, rows: list[dict]) -> None:
         """체결 자리 가득 참 (한 번만): 감시 중단 + cancel_on_full src 미체결 매수 취소."""
@@ -567,6 +584,7 @@ class Engine:
         매수 마감(min(end, cancel_unfilled_at, close_at)) 지난 src·닿은 종목은 감시에서 뺌
         (자리·상한에 막힌 것만 유지)."""
         px = self.state.snapshot_px()
+        t0 = self._clock.now()
         k = 0
         for t in sorted(self.watching,
                         key=lambda t: (self._policies[self.cands[t]["src"]].priority, t)):
@@ -595,6 +613,10 @@ class Engine:
                     if is_err and msg is not None:
                         self.stats["errors"].append(msg)
                     continue
+            if now + (self._clock.now() - t0) >= self._buy_end_dt[src]:
+                # pre_buy 사이 마감 지남 — 마감 지난 것과 같은 처리 (감시 끝·주문 없음)
+                self.ordered.discard(t)
+                continue
             res = self._io.buy(t, c["qty"], c["limit"])
             if res.get("status") in ("submitted", "dry_run") and res.get("order_no"):
                 self.stats["ordered"].append(t)
