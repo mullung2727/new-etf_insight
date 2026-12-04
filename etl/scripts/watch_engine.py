@@ -434,6 +434,7 @@ class Engine:
 
     def _refresh(self, now: datetime, force: bool = False) -> bool:
         """poke(00 이벤트)거나 마지막 조회 후 일정 시간 지났으면 체결·미체결·잔고 조회.
+        미체결 먼저·체결 나중 — 사이 체결은 양쪽에 잡혀 묶인 수량 많게(안전 쪽).
         하나라도 실패(None)면 False — 이번 바퀴는 건너뛴다.
         실패 후에도 다음 재시도까지 FILL_INTERVAL_S 간격 (poke 여도 지킴, force 면 무시).
         finish_at 이후 5분 연속 실패면 경고 1회 + done 으로 끝낸다."""
@@ -445,10 +446,10 @@ class Engine:
         if (not poke and self.last_fill_check is not None
                 and (now - self.last_fill_check).total_seconds() < FILL_INTERVAL_S):
             return self.bf is not None
-        bf = self._io.fills("buy")
-        sf = self._io.fills("sell")
         ub = self._io.unfilled("buy")
         us = self._io.unfilled("sell")
+        bf = self._io.fills("buy")
+        sf = self._io.fills("sell")
         trad = self._io.tradable()
         if None in (bf, sf, ub, us, trad):
             self._refresh_fail_at = now
@@ -744,11 +745,16 @@ class Engine:
                     self._err(f"{t} 익절 매도 실패 {delta}주 @{tp:,}")
 
     def _close_srcs(self, srcs: set[str], rows: list[dict], hhmm: str) -> bool:
-        """정리: ① 매수 취소·익절 취소 확인 → ② 잔고·체결 한 번 조회 → ③ 행별 시장가.
-        정리 대상 아닌 src 는 안 건드림. ② 실패면 False, 끝까지 가면 True."""
+        """정리: ① 매수 취소·미체결 매도 새로 조회·익절 취소 확인 → ② 잔고·체결 한 번 조회 → ③ 행별 시장가(낸 종목 건너뜀).
+        정리 대상 아닌 src 는 안 건드림. 조회 실패·익절 취소 미확인 있으면 False, 끝까지 가면 True."""
         print(f"{self._tag} {(hhmm + ' ') if hhmm else ''}정리 시작", flush=True)
         for s in sorted(srcs):
             self._cancel_buys({s}, rows, f"[{self._label.get(s, '')}] {hhmm} 매수취소")
+        us = self._io.unfilled("sell")
+        if us is None:
+            self._err("미체결 매도 조회 실패 — 시장가 안 냄")
+            return False
+        self.us = us
         unconfirmed: set[str] = set()
         for r in rows:
             if r.get("src") not in srcs or not r.get("ord1"):
@@ -785,6 +791,8 @@ class Engine:
             t = r["ticker"]
             if t in unconfirmed:
                 continue
+            if t in self.mkt_closed:
+                continue
             label = self._label.get(r.get("src"), "")
             fq = (self.bf.get(normalize_order_no(r["ord1"])) or {}).get("qty") or 0
             sold_q, _ = sold(r, self.sf)
@@ -794,6 +802,8 @@ class Engine:
                 continue
             if self._market_sell(r, t, q, label, f"{hhmm} 시장가"):
                 self.stats["closed"].append(t)
+        if unconfirmed:
+            return False
         return True
 
     def _track_sells(self, rows: list[dict]) -> None:

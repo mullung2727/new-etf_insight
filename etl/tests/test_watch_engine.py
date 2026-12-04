@@ -879,5 +879,88 @@ class ClosePendingRetryTest(unittest.TestCase):
         self.assertEqual([c for c in io.calls if c[0] == "sell"], sells2)
 
 
+class CloseUnconfirmedPendingTest(unittest.TestCase):
+    def test_tp_cancel_unconfirmed_stays_pending_then_markets(self):
+        io = FakeIO(rows=[_row("111111", q1=50)],
+                    bf={"B_111111": {"qty": 50, "price": 8000}},
+                    trad={"111111": 50})
+        policies = {"A": _pol(tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111", qty=50)], policies, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.step(_at(13, 5))  # 익절 50
+        r = io.day_rows()[0]
+        io.us[norm(r["sell_ord"])] = {"ticker": "111111", "oso_qty": 50}
+        eng.step(_at(13, 44, 50))  # 정리 직전 fresh
+        with patch.object(we.chase_engine, "cancel_confirmed",
+                          side_effect=[False, True]):
+            eng.step(_at(13, 45))  # 정리(cache): 취소 미확인 → 대기
+            self.assertEqual(eng._close_pending, {"A": "13:45"})
+            self.assertEqual(len([c for c in io.calls if c[0] == "sell"]), 1)
+            self.assertTrue(any("미확인" in e for e in eng.stats["errors"]))
+            eng.step(_at(13, 46))  # 다음 fresh: 취소 확인 → 시장가 1번
+        sells = [c for c in io.calls if c[0] == "sell"]
+        self.assertEqual(sells[-1], ("sell", "111111", 50, None))
+        self.assertEqual(len(sells), 2)
+        self.assertEqual(eng._close_pending, {})
+
+
+class CloseFreshUsTest(unittest.TestCase):
+    def test_prev_wheel_tp_in_fresh_us_gets_cancelled(self):
+        io = FakeIO(rows=[_row("111111", q1=50)],
+                    bf={"B_111111": {"qty": 50, "price": 8000}},
+                    trad={"111111": 50})
+        policies = {"A": _pol(tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111", qty=50)], policies, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.step(_at(13, 5))  # 익절 50
+        r = io.day_rows()[0]
+        tp_ord = r["sell_ord"]
+        eng.step(_at(13, 44, 50))  # fresh, us 빈 캐시
+        self.assertEqual(eng.us, {})
+        io.us = {norm(tp_ord): {"ticker": "111111", "oso_qty": 50}}  # broker에만 있음(캐시와 별 객체)
+        eng.step(_at(13, 45))  # 정리(cache): 새 us로 취소 호출
+        cancels = [c for c in io.calls if c[0] == "cancel"]
+        self.assertIn(tp_ord, [c[1] for c in cancels])
+        sells = [c for c in io.calls if c[0] == "sell"]
+        self.assertEqual(sells[-1], ("sell", "111111", 50, None))
+
+
+class CloseRetryMktSkipTest(unittest.TestCase):
+    def test_marketed_ticker_skipped_on_retry(self):
+        io = FakeIO(rows=[_row("111111", q1=10), _row("222222", q1=10)],
+                    bf={"B_111111": {"qty": 10, "price": 5000},
+                        "B_222222": {"qty": 10, "price": 5000}},
+                    trad={"111111": 10, "222222": 10})
+        policies = {"A": _pol(tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111"), _cand("222222")], policies, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.step(_at(13, 5))  # 익절 2건
+        rows = {r["ticker"]: r for r in io.day_rows()}
+        tp1, tp2 = rows["111111"]["sell_ord"], rows["222222"]["sell_ord"]
+        io.us[norm(tp1)] = {"ticker": "111111", "oso_qty": 10}
+        io.us[norm(tp2)] = {"ticker": "222222", "oso_qty": 10}
+        eng.step(_at(13, 44, 50))  # fresh
+        orig_cancel = io.cancel
+
+        def fail_tp2(no, t):
+            if norm(no) == norm(tp2):
+                return False
+            return orig_cancel(no, t)
+
+        with patch.object(io, "cancel", side_effect=fail_tp2):
+            eng.step(_at(13, 45))  # 111111 시장가, 222222 미확인 → 대기
+        self.assertEqual(eng._close_pending, {"A": "13:45"})
+        mkts = [c for c in io.calls if c[0] == "sell" and c[3] is None]
+        self.assertEqual(mkts, [("sell", "111111", 10, None)])
+        eng.step(_at(13, 46))  # 재호출: 111111 다시 안 냄, 222222 시장가
+        mkts2 = [c for c in io.calls if c[0] == "sell" and c[3] is None]
+        self.assertEqual(mkts2, [("sell", "111111", 10, None),
+                                 ("sell", "222222", 10, None)])
+        self.assertEqual(eng._close_pending, {})
+
+
 if __name__ == "__main__":
     unittest.main()
