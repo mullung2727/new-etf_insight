@@ -271,6 +271,9 @@ class Engine:
         self._need_fill_recheck = False  # 취소 확인 뒤 fills 재조회 실패 → 다음 _refresh 성공 때 st1 정리
         self._fill_recheck: dict[str, tuple[str, str]] = {}  # 체결 재확인 대기 — 정규번호 → (원래번호, ticker)
         self._src_n = {s: 0 for s in self._policies}  # src 별 낸 주문 수 (성공분)
+        for r in io.day_rows() or []:  # 재시작해도 하루 상한 유지 — 시작 때 한 번만 원장에서 셈
+            if r.get("src") in self._src_n and r.get("ord1"):
+                self._src_n[r["src"]] += 1
         probe = clock.now()
         self._start_dt = {s: _at(E, p.start, probe) for s, p in self._policies.items()}
         self._end_dt = {s: _at(E, p.end, probe) for s, p in self._policies.items()}
@@ -416,6 +419,8 @@ class Engine:
             late = {(self.cands.get(t) or {}).get("src") for t in self.watching}
             late = {s for s in late if s in self._end_dt and self._end_dt[s] > self._finish_dt}
             if not late or all(now >= self._end_dt[s] for s in late):
+                if self.finished_leftover:
+                    self._finish_leftover()
                 self.done = True
 
     def _refresh(self, now: datetime) -> bool:
@@ -706,7 +711,7 @@ class Engine:
                     if mno:
                         self.tp_sold[t] = self.tp_sold.get(t, 0) + q
                         self.mkt_closed.add(t)
-                        self._io.update(t, sell_ord=",".join(ords(r) + [mno]),
+                        self._io.update(t, sell_ord=",".join(ords(r, "sell_ord") + [mno]),
                                         sell_status="close_ordered", reason="close")
                         print(f"{self._tag} [{label}] {t} {self._after_phrase(src)} 시장가 "
                               f"{q}주 → {mno}", flush=True)
@@ -723,7 +728,7 @@ class Engine:
                     self.tp_sold[t] = self.tp_sold.get(t, 0) + delta
                     self.stats["tp_n"] += 1
                     self.stats["tp_tickers"].add(t)
-                    self._io.update(t, sell_ord=",".join(ords(r) + [no]),
+                    self._io.update(t, sell_ord=",".join(ords(r, "sell_ord") + [no]),
                                     tp_price=tp, sell_status="tp_open")
                     print(f"{self._tag} [{label}] {t} 익절 매도 {delta}주 @{tp:,} → {no}", flush=True)
                 else:
@@ -797,7 +802,7 @@ class Engine:
                 self.tp_sold[t] = sold_q + q  # 취소된 익절분은 판 걸로 치지 않음 — 남은 수량은 다음 바퀴가 처리
                 self.stats["closed"].append(t)
                 self.mkt_closed.add(t)
-                self._io.update(t, sell_ord=",".join(ords(r) + [mno]),
+                self._io.update(t, sell_ord=",".join(ords(r, "sell_ord") + [mno]),
                                 sell_status="close_ordered", reason="close")
                 print(f"{self._tag} [{label}] {hhmm} 시장가 {t} {q}주 → {mno}", flush=True)
             else:

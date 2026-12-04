@@ -732,5 +732,57 @@ class FinishLeftoverRecheckTest(unittest.TestCase):
         self.assertIn(("111111", 4), eng.stats["leftover"])
 
 
+class MaxOrdersLedgerTest(unittest.TestCase):
+    def test_ledger_order_counts_toward_cap(self):
+        io = FakeIO(rows=[_row("999999", ord1="X1")])
+        policies = {"A": _pol(max_orders=1)}
+        eng = we.Engine(E, URL, [_cand("111111")], policies, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        eng.step(_at(13, 5))
+        self.assertEqual([c for c in io.calls if c[0] == "buy"], [])
+        self.assertIn("111111", eng.watching)
+
+
+class SellOrd2UntouchedTest(unittest.TestCase):
+    def test_close_market_appends_sell_ord_only(self):
+        io = FakeIO(rows=[_row("111111", q1=50, sell_ord="S1", sell_ord2="S2")],
+                    bf={"B_111111": {"qty": 50, "price": 8000}},
+                    trad={"111111": 50})
+        policies = {"A": _pol(tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111", qty=50)], policies, io,
+                        FakeClock(_at(13, 45)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.step(_at(13, 45))
+        sells = [c for c in io.calls if c[0] == "sell"]
+        self.assertEqual(sells, [("sell", "111111", 50, None)])
+        r = io.day_rows()[0]
+        self.assertEqual(r["sell_ord"], "S1,S1_111111")
+        self.assertEqual(r["sell_ord2"], "S2")
+
+
+class FinishLeftoverDoneRefreshTest(unittest.TestCase):
+    def test_sell_fill_before_late_end_clears_leftover_at_done(self):
+        notified = []
+        io = FakeIO(rows=[_row("111111", q1=10, ord1="B1")],
+                    bf={"B1": {"qty": 4, "price": 8000}},
+                    trad={"111111": 4})
+        policies = {"A": _pol(end="13:30:00", tp_mult=1.04),
+                    "B": _pol(end="14:30:00")}
+        eng = we.Engine(E, URL, [_cand("111111", "A"), _cand("222222", "B")],
+                        policies, io, FakeClock(_at(13, 50)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        notify=notified.append)
+        eng.step(_at(13, 50))
+        self.assertIn(("111111", 4), eng.stats["leftover"])
+        self.assertFalse(eng.done)
+        r = io.day_rows()[0]
+        io.sf[norm(r["sell_ord"])] = {"qty": 4, "price": 8320}
+        eng.step(_at(14, 30))
+        self.assertTrue(eng.done)
+        self.assertNotIn("111111", [t for t, _q in eng.stats["leftover"]])
+
+
 if __name__ == "__main__":
     unittest.main()
