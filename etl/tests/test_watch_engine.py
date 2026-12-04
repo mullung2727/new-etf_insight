@@ -360,6 +360,28 @@ class ExceptCloseTest(unittest.TestCase):
         self.assertIn("정리 못 함", notified[0])
         self.assertIn("수동 확인 필요", notified[0])
 
+    def test_tp_cancel_unconfirmed_exception_notifies_cannot_close(self):
+        notified = []
+        io = FakeIO(rows=[_row("111111", q1=10, sell_ord="S1", tp_price=5200,
+                               sell_status="tp_open")],
+                    bf={"B_111111": {"qty": 10, "price": 5000}},
+                    us={"S1": {"ticker": "111111", "oso_qty": 10}},
+                    trad={"111111": 10})
+        policies = {"A": _pol(tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111")], policies, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        notify=notified.append)
+        with patch.object(we, "sse_loop", lambda *a, **k: None):
+            with patch.object(we.Engine, "step", side_effect=RuntimeError("boom")):
+                with patch.object(we.chase_engine, "cancel_confirmed",
+                                  return_value=False):
+                    stats = eng.run()
+        self.assertEqual(stats["fatal"], "RuntimeError('boom')")
+        self.assertEqual(len(notified), 1)
+        self.assertIn("정리 못 함", notified[0])
+        self.assertIn("수동 확인 필요", notified[0])
+
 
 class RefreshFailQuitTest(unittest.TestCase):
     def test_5min_fail_after_finish_warns_once_and_done(self):
@@ -960,6 +982,53 @@ class CloseRetryMktSkipTest(unittest.TestCase):
         self.assertEqual(mkts2, [("sell", "111111", 10, None),
                                  ("sell", "222222", 10, None)])
         self.assertEqual(eng._close_pending, {})
+
+
+class CloseRetryMktCancelSkipTest(unittest.TestCase):
+    def test_retry_skips_cancel_for_marketed_ticker(self):
+        io = FakeIO(rows=[_row("111111", q1=10, sell_ord="TA", tp_price=5200,
+                               sell_status="tp_open"),
+                         _row("222222", q1=10, sell_ord="TB", tp_price=5200,
+                               sell_status="tp_open")],
+                    bf={"B_111111": {"qty": 10, "price": 5000},
+                        "B_222222": {"qty": 10, "price": 5000}},
+                    us={"TA": {"ticker": "111111", "oso_qty": 10},
+                        "TB": {"ticker": "222222", "oso_qty": 10}},
+                    trad={"111111": 10, "222222": 10})
+        policies = {"A": _pol(tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111"), _cand("222222")], policies, io,
+                        FakeClock(_at(13, 45)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        seen = []
+        tb_n = [0]
+
+        def fake_cc(api, no, t, side=None):
+            seen.append((no, t))
+            if norm(no) == "TB":
+                tb_n[0] += 1
+                return tb_n[0] > 1  # B 익절 취소 첫 호출만 미확인
+            return True
+
+        with patch.object(we.chase_engine, "cancel_confirmed",
+                          side_effect=fake_cc):
+            ok1 = eng._close_srcs({"A"}, io.day_rows(), "13:45")
+        self.assertFalse(ok1)  # B 미확인 → False
+        mkts = [c for c in io.calls if c[0] == "sell" and c[3] is None]
+        self.assertEqual(mkts, [("sell", "111111", 10, None)])  # A만 시장가
+        mno = [o for o in io.day_rows()[0]["sell_ord"].split(",") if o != "TA"][0]
+        n1 = len(seen)
+        io.us = {norm(mno): {"ticker": "111111", "oso_qty": 10},  # 새 us에 A 시장가 미체결
+                 "TB": {"ticker": "222222", "oso_qty": 10}}
+        with patch.object(we.chase_engine, "cancel_confirmed",
+                          side_effect=fake_cc):
+            ok2 = eng._close_srcs({"A"}, io.day_rows(), "13:45")
+        self.assertTrue(ok2)
+        phase2 = seen[n1:]
+        self.assertTrue(any(norm(no) == "TB" for no, _t in phase2))  # B 취소 재시도
+        self.assertEqual([t for _no, t in phase2 if t == "111111"], [])  # A cancel 없음
+        mkts2 = [c for c in io.calls if c[0] == "sell" and c[3] is None]
+        self.assertEqual(mkts2, [("sell", "111111", 10, None),
+                                 ("sell", "222222", 10, None)])
 
 
 if __name__ == "__main__":
