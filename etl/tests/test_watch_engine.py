@@ -276,7 +276,7 @@ class SlotsTest(unittest.TestCase):
         eng.state.update_px("111111", 5000)
         eng.step(_at(13, 5))
         self.assertEqual(eng._sent, {norm("B_111111"): _at(13, 5)})
-        self.assertEqual(eng._sent_info, {norm("B_111111"): ("111111", "A")})
+        self.assertEqual(eng._sent_info, {norm("B_111111"): ("111111", "A", "B_111111")})
         eng.step(_at(13, 6, 10))  # 70초 뒤 refresh, ub·bf 모두 없음
         self.assertEqual(eng._sent, {})
         self.assertEqual(eng._sent_info, {})
@@ -441,6 +441,76 @@ class SentCancelTest(unittest.TestCase):
         self.assertEqual(eng._sent, {})
         self.assertEqual(eng._sent_info, {})
         self.assertEqual(io.day_rows()[0]["st1"], "cancelled")
+
+
+class RefreshFailBeforeFinishTest(unittest.TestCase):
+    def test_fail_from_10min_before_finish_quits_at_finish_plus_5(self):
+        notified = []
+        io = FakeIO()
+        io.bf = io.sf = io.ub = io.us = io.trad = None  # refresh 계속 실패
+        policies = {"A": _pol()}
+        eng = we.Engine(E, URL, [_cand("111111")], policies, io,
+                        FakeClock(_at(13, 40)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        notify=notified.append)
+        t = _at(13, 40)  # finish 10분 전부터 실패
+        while t < _at(13, 54):
+            eng.step(t)
+            self.assertFalse(eng.done)
+            t += timedelta(minutes=1)
+        eng.step(_at(13, 54))  # finish+4분 — 아직 안 끝남
+        self.assertFalse(eng.done)
+        eng.step(_at(13, 55))  # finish+5분 — 경고 1회 + done
+        self.assertTrue(eng.done)
+        self.assertEqual(len(notified), 1)
+        self.assertIn("⚠", notified[0])
+
+
+class SentOriginalNoTest(unittest.TestCase):
+    def test_cancel_uses_original_padded_no(self):
+        io = FakeIO()
+        io.buy_res = {"111111": {"order_no": "0000139", "status": "submitted",
+                                 "message": ""}}
+        policies = {"A": _pol(end="14:00:00", cancel_unfilled_at="13:15:00")}
+        eng = we.Engine(E, URL, [_cand("111111")], policies, io,
+                        FakeClock(_at(13, 14, 50)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        eng.step(_at(13, 14, 50))
+        self.assertEqual(eng._sent_info,
+                         {norm("0000139"): ("111111", "A", "0000139")})
+        eng.step(_at(13, 15))
+        cancels = [c for c in io.calls if c[0] == "cancel"]
+        self.assertEqual(cancels, [("cancel", "0000139", "111111")])
+        self.assertEqual(eng._sent, {})
+        self.assertEqual(eng._sent_info, {})
+        self.assertEqual(io.day_rows()[0]["st1"], "cancelled")
+
+
+class ClosePartialTradableTest(unittest.TestCase):
+    def test_close_markets_tradable_only_and_next_wheel_sells_rest(self):
+        io = FakeIO(rows=[_row("111111", q1=50)],
+                    bf={"B_111111": {"qty": 50, "price": 8000}},
+                    trad={"111111": 50})
+        policies = {"A": _pol(tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111", qty=50)], policies, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.step(_at(13, 5))  # 익절 50주 지정가
+        self.assertEqual(eng.tp_sold.get("111111"), 50)
+        r = io.day_rows()[0]
+        io.us[norm(r["sell_ord"])] = {"ticker": "111111", "oso_qty": 50}
+        io.trad = {"111111": 20}  # 정리 시점 매도가능 20주
+        eng.step(_at(13, 45))  # 정리: 익절 취소 + 시장가 20주
+        sells = [c for c in io.calls if c[0] == "sell"]
+        self.assertEqual(sells, [("sell", "111111", 50, 8320),
+                                 ("sell", "111111", 20, None)])
+        self.assertEqual(eng.tp_sold.get("111111"), 20)
+        io.trad = {"111111": 50}  # 다음 바퀴 매도가능 50·체결 50
+        eng.step(_at(13, 46))  # 남은 30주 시장가
+        sells = [c for c in io.calls if c[0] == "sell"]
+        self.assertEqual(sells[-1], ("sell", "111111", 30, None))
+        self.assertEqual(eng.tp_sold.get("111111"), 50)
 
 
 if __name__ == "__main__":

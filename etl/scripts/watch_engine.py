@@ -265,7 +265,7 @@ class Engine:
         self.watching = set(self.cands)
         self.ordered = set()
         self._sent: dict[str, datetime] = {}  # 낸 매수 ord1(정규화) → 낸 시각. ub 갱신 사이 자리 셈·취소용
-        self._sent_info: dict[str, tuple[str, str]] = {}  # 낸 매수 ord1(정규화) → (ticker, src)
+        self._sent_info: dict[str, tuple[str, str, str]] = {}  # 낸 매수 ord1(정규화) → (ticker, src, 원래 broker 주문번호)
         self._src_n = {s: 0 for s in self._policies}  # src 별 낸 주문 수 (성공분)
         probe = clock.now()
         self._start_dt = {s: _at(E, p.start, probe) for s, p in self._policies.items()}
@@ -434,7 +434,7 @@ class Engine:
             if self._refresh_fail_since is None:
                 self._refresh_fail_since = now
             if (not self._refresh_fail_warned and now >= self._finish_dt
-                    and (now - self._refresh_fail_since).total_seconds() >= REFRESH_FAIL_QUIT_S):
+                    and (now - max(self._finish_dt, self._refresh_fail_since)).total_seconds() >= REFRESH_FAIL_QUIT_S):
                 self._refresh_fail_warned = True
                 msg = f"{self._finish_hhmm} 이후 체결 조회 5분 연속 실패 — 종료"
                 self.stats["errors"].append(msg)
@@ -485,14 +485,15 @@ class Engine:
 
     def _sent_targets(self, srcs: set[str]) -> list[tuple[str, str, str]]:
         # cancel_confirmed 는 cancel 요청 성공 + 미체결 목록에 없으면 확인으로 보므로 아직 목록에 안 뜬 주문도 처리된다
+        # 번호는 원래 broker 주문번호(0 채움 그대로) — broker 취소 호출용. 중복 제거는 호출자가 정규화해서 한다
         out = []
-        for no in self._sent:
-            info = self._sent_info.get(no)
+        for nno in self._sent:
+            info = self._sent_info.get(nno)
             if info is None:
                 continue
-            t, s = info
+            t, s, orig = info
             if s in srcs:
-                out.append((no, t, s))
+                out.append((orig, t, s))
         return out
 
     def _on_slots_full(self, rows: list[dict]) -> None:
@@ -515,8 +516,9 @@ class Engine:
             targets.append((no, r["ticker"]))
         full_srcs = {s for s, p in self._policies.items() if p.cancel_on_full}
         for no, t, _s in self._sent_targets(full_srcs):
-            if no not in seen:
-                seen.add(no)
+            nno = normalize_order_no(no)
+            if nno not in seen:
+                seen.add(nno)
                 targets.append((no, t))
         for no, t in targets:
             ok = chase_engine.cancel_confirmed(api, no, t, side="buy")
@@ -568,7 +570,7 @@ class Engine:
                 self._src_n[src] += 1
                 _no = normalize_order_no(res["order_no"])
                 self._sent[_no] = now
-                self._sent_info[_no] = (t, src)
+                self._sent_info[_no] = (t, src, res["order_no"])
                 if pol.make_row is not None:
                     row = pol.make_row(c, res["order_no"], res["status"])
                 else:
@@ -603,8 +605,9 @@ class Engine:
             seen.add(normalize_order_no(no))
             targets.append((no, r["ticker"]))
         for no, t, _s in self._sent_targets({src}):
-            if no not in seen:
-                seen.add(no)
+            nno = normalize_order_no(no)
+            if nno not in seen:
+                seen.add(nno)
                 targets.append((no, t))
         for no, t in targets:
             ok = chase_engine.cancel_confirmed(api, no, t, side="buy")
@@ -680,15 +683,16 @@ class Engine:
                     if r.get("src") in srcs and r.get("ord1")
                     and normalize_order_no(r["ord1"]) in self.ub}
         for no, t, s in self._sent_targets(srcs):
-            if no in row_buys:  # 행 루프가 처리 — 중복 제거
+            nno = normalize_order_no(no)
+            if nno in row_buys:  # 행 루프가 처리 — 중복 제거
                 continue
             ok = chase_engine.cancel_confirmed(api, no, t, side="buy")
             print(f"{self._tag} [{self._label.get(s, '')}] {hhmm} 매수취소 {t} → "
                   f"{'확인' if ok else '미확인'}", flush=True)
             if ok:
-                self._sent.pop(no, None)
-                self._sent_info.pop(no, None)
-            if ok and ((self.bf.get(no) or {}).get("qty") or 0) == 0:
+                self._sent.pop(nno, None)
+                self._sent_info.pop(nno, None)
+            if ok and ((self.bf.get(nno) or {}).get("qty") or 0) == 0:
                 self._io.update(t, st1="cancelled")
         for r in rows:
             if r.get("src") not in srcs or not r.get("ord1"):
@@ -735,7 +739,7 @@ class Engine:
                 continue
             mno = self._io.sell(t, q, None)
             if mno:
-                self.tp_sold[t] = max(self.tp_sold.get(t, 0), sold_q + q)  # 정리분 반영 — 다음 바퀴 이중 매도 방지
+                self.tp_sold[t] = sold_q + q  # 취소된 익절분은 판 걸로 치지 않음 — 남은 수량은 다음 바퀴가 처리
                 self.stats["closed"].append(t)
                 self.mkt_closed.add(t)
                 self._io.update(t, sell_ord=",".join(ords(r) + [mno]),
