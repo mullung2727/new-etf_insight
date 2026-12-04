@@ -348,7 +348,7 @@ class Engine:
                     if not ok:
                         for s in self._close_dt:
                             self._close_pending[s] = hhmm
-                    close_attempted = True
+                    close_attempted = ok
             except Exception as exc2:
                 print(f"{self._tag} 예외 정리 중 추가 예외: {exc2!r}", flush=True)
             self.stats["fatal"] = repr(exc)
@@ -760,6 +760,8 @@ class Engine:
             if r.get("src") not in srcs or not r.get("ord1"):
                 continue
             t = r["ticker"]
+            if t in self.mkt_closed:
+                continue  # 시장가 낸 종목 — 재호출 때 시장가 주문 취소 방지 (③도 건너뜀)
             label = self._label.get(r.get("src"), "")
             confirmed = True
             for o in ords(r):
