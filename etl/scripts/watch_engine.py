@@ -392,8 +392,8 @@ class Engine:
         used = slots_used(rows, self.bf, ub_eff, self._srcs)
         if filled >= self._max_slots and not self.slots_full:
             self._on_slots_full(rows)
-        if self.watching and used < self._max_slots:
-            self._try_buys(now, used)
+        if self.watching and used < self._max_slots and not self._need_fill_recheck:
+            self._try_buys(now, used)  # 체결 재확인 끝날 때까지 새 매수 금지
         for src in sorted(s for s, dt in self._cancel_dt.items()
                           if now >= dt and s not in self._cancelled):
             self._cancelled.add(src)
@@ -459,6 +459,8 @@ class Engine:
                 self._buy_cancel_ok(_orig, _t)
             self._fill_recheck.clear()
             self._need_fill_recheck = False
+            if self.finished_leftover:
+                self.finished_leftover = False  # 잔량 보고 갱신 — 같은 바퀴 끝에서 _finish_leftover 재실행
         self._prune_sent(now)
         self._fresh = True
         return True
@@ -822,7 +824,7 @@ class Engine:
                       f"{sold_q}주 @ {spx:,.0f}", flush=True)
 
     def _finish_leftover(self) -> None:
-        """finish_at 잔량 확인. 남으면 ⚠ (원장 sell_status 그대로 둔다)."""
+        """finish_at 잔량 확인. 남으면 ⚠ (원장 sell_status 그대로 둔다). 재실행 땐 바뀐 경우에만 알림."""
         left = []
         for r in self._io.day_rows():
             if r.get("src") not in self._tp_srcs or not r.get("ord1"):
@@ -831,8 +833,9 @@ class Engine:
             sold_q, _ = sold(r, self.sf)
             if fq - sold_q > 0:
                 left.append((r["ticker"], fq - sold_q))
+        prev = self.stats.get("leftover")
         self.stats["leftover"] = left
-        if left:
+        if left and left != prev:
             what = ", ".join(f"{t} {q}주" for t, q in left)
             hhmm = self._finish_hhmm
             body = (f"{self._tag} {self.E}\n{hhmm} 보유 잔량: {what}\n"

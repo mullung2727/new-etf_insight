@@ -678,5 +678,59 @@ class RetryCancelFillRecheckTest(unittest.TestCase):
             self.assertTrue(eng.done)
 
 
+class FillRecheckBuyBlockTest(unittest.TestCase):
+    def test_touch_while_recheck_no_order_then_orders(self):
+        io = FakeIO(rows=[_row("999999", ord1="U1", q1=10)],
+                    ub={"U1": {"ticker": "999999", "oso_qty": 10}})
+        policies = {"A": _pol()}
+        eng = we.Engine(E, URL, [_cand("111111")], policies, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng._pending_cancel[norm("U1")] = ("U1", "999999")
+        eng.state.update_px("111111", 5000)
+        with patch.object(we.chase_engine, "cancel_confirmed",
+                          return_value=True):
+            with patch.object(io, "fills", side_effect=[{}, {}, None]):
+                eng.step(_at(13, 5))  # 재확인 대기 시작 — 닿아도 주문 없음
+        self.assertTrue(eng._need_fill_recheck)
+        self.assertEqual([c for c in io.calls if c[0] == "buy"], [])
+        self.assertIn("111111", eng.watching)
+        eng.step(_at(13, 5, 31))  # 재확인 끝 — 같은 닿음에 주문
+        self.assertFalse(eng._need_fill_recheck)
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 5000)])
+
+
+class FinishLeftoverRecheckTest(unittest.TestCase):
+    def test_finish_recheck_reruns_leftover_with_new_fill(self):
+        notified = []
+        io = FakeIO(rows=[_row("111111", ord1="U1", q1=10)],
+                    ub={"U1": {"ticker": "111111", "oso_qty": 10}},
+                    trad={"111111": 0})
+        policies = {"A": _pol(tp_mult=1.04)}
+        eng = we.Engine(E, URL, [], policies, io,
+                        FakeClock(_at(13, 50)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        notify=notified.append)
+        eng._pending_cancel[norm("U1")] = ("U1", "111111")
+        with patch.object(we.chase_engine, "cancel_confirmed",
+                          return_value=True):
+            with patch.object(io, "fills", side_effect=[{}, {}, None]):
+                eng.step(_at(13, 50))  # finish 바퀴에 재확인 대기 — 잔량 빈 채로 finish
+        self.assertTrue(eng._need_fill_recheck)
+        self.assertTrue(eng.finished_leftover)
+        self.assertEqual(eng.stats["leftover"], [])
+        self.assertFalse(eng.done)
+        io.bf = {"U1": {"qty": 4, "price": 8000}}
+        eng.step(_at(13, 50, 31))  # 다음 refresh 체결 4주 — 잔량 보고 갱신
+        self.assertFalse(eng._need_fill_recheck)
+        self.assertEqual(io.day_rows()[0]["st1"], "partial")
+        self.assertIn(("111111", 4), eng.stats["leftover"])
+        self.assertEqual(len(notified), 1)  # 바뀐 잔량 1회만 알림
+        eng._finish_leftover()  # 같은 잔량 재실행 — 알림 중복 없음
+        self.assertEqual(len(notified), 1)
+        self.assertIn(("111111", 4), eng.stats["leftover"])
+
+
 if __name__ == "__main__":
     unittest.main()
