@@ -513,5 +513,80 @@ class ClosePartialTradableTest(unittest.TestCase):
         self.assertEqual(eng.tp_sold.get("111111"), 50)
 
 
+class PendingCancelTest(unittest.TestCase):
+    def test_cancel_fail_retries_and_blocks_done(self):
+        io = FakeIO(rows=[_row("111111", ord1="U1", q1=10)],
+                    ub={"U1": {"ticker": "111111", "oso_qty": 10}})
+        policies = {"A": _pol(cancel_unfilled_at="13:15:00")}
+        eng = we.Engine(E, URL, [], policies, io,
+                        FakeClock(_at(13, 15)),
+                        max_slots=5, finish_at="13:15:00", tp_price=_tp)
+        with patch.object(we.chase_engine, "cancel_confirmed",
+                          side_effect=[False, True]):
+            eng.step(_at(13, 15))  # 취소 실패 → 대기 등록, done 안 됨
+            self.assertIn(norm("U1"), eng._pending_cancel)
+            self.assertEqual(io.day_rows()[0]["st1"], "submitted")
+            self.assertEqual(len(eng.stats["errors"]), 1)
+            self.assertFalse(eng.done)
+            eng.step(_at(13, 15, 10))  # 재시도 성공 → cancelled, done
+            self.assertEqual(eng._pending_cancel, {})
+            self.assertEqual(io.day_rows()[0]["st1"], "cancelled")
+            self.assertEqual(len(eng.stats["errors"]), 1)
+            self.assertTrue(eng.done)
+
+
+class ClosedTradableNoneTest(unittest.TestCase):
+    def test_none_skips_then_next_wheel_markets(self):
+        io = FakeIO(rows=[_row("111111", q1=50)],
+                    bf={"B_111111": {"qty": 50, "price": 8000}},
+                    trad={"111111": 50})
+        policies = {"A": _pol(tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111", qty=50)], policies, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.step(_at(13, 5))  # 익절 50
+        r = io.day_rows()[0]
+        io.us[norm(r["sell_ord"])] = {"ticker": "111111", "oso_qty": 50}
+        io.trad = {"111111": 20}
+        eng.step(_at(13, 45))  # 정리: 시장가 20, 남은 30
+        sells = [c for c in io.calls if c[0] == "sell"]
+        self.assertEqual(len(sells), 2)
+        self.assertEqual(eng.tp_sold.get("111111"), 20)
+        with patch.object(io, "tradable", side_effect=[{"111111": 50}, None,
+                                                       {"111111": 50}, {"111111": 50}]):
+            eng.step(_at(13, 46))  # tradable None → 시장가 없음
+            self.assertEqual([c for c in io.calls if c[0] == "sell"], sells)
+            self.assertEqual(eng.tp_sold.get("111111"), 20)
+            eng.step(_at(13, 47))  # 다음 바퀴 → 남은 30 시장가
+        sells2 = [c for c in io.calls if c[0] == "sell"]
+        self.assertEqual(sells2[-1], ("sell", "111111", 30, None))
+        self.assertEqual(eng.tp_sold.get("111111"), 50)
+
+
+class CloseTpSoldZeroTest(unittest.TestCase):
+    def test_tradable_zero_resets_then_next_wheel_markets_full(self):
+        io = FakeIO(rows=[_row("111111", q1=50)],
+                    bf={"B_111111": {"qty": 50, "price": 8000}},
+                    trad={"111111": 50})
+        policies = {"A": _pol(tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111", qty=50)], policies, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.step(_at(13, 5))  # 익절 50
+        self.assertEqual(eng.tp_sold.get("111111"), 50)
+        r = io.day_rows()[0]
+        io.us[norm(r["sell_ord"])] = {"ticker": "111111", "oso_qty": 50}
+        io.trad = {"111111": 0}
+        eng.step(_at(13, 45))  # 정리: tradable 0 → 시장가 없음, tp_sold 0
+        sells = [c for c in io.calls if c[0] == "sell"]
+        self.assertEqual(len(sells), 1)  # 익절만
+        self.assertEqual(eng.tp_sold.get("111111"), 0)
+        io.trad = {"111111": 50}
+        eng.step(_at(13, 46))  # 다음 바퀴 → 시장가 50
+        sells2 = [c for c in io.calls if c[0] == "sell"]
+        self.assertEqual(sells2[-1], ("sell", "111111", 50, None))
+        self.assertEqual(eng.tp_sold.get("111111"), 50)
+
+
 if __name__ == "__main__":
     unittest.main()

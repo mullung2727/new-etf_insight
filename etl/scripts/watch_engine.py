@@ -266,6 +266,7 @@ class Engine:
         self.ordered = set()
         self._sent: dict[str, datetime] = {}  # 낸 매수 ord1(정규화) → 낸 시각. ub 갱신 사이 자리 셈·취소용
         self._sent_info: dict[str, tuple[str, str, str]] = {}  # 낸 매수 ord1(정규화) → (ticker, src, 원래 broker 주문번호)
+        self._pending_cancel: dict[str, tuple[str, str]] = {}  # 미확인 매수 취소 재시도 대기 — 정규번호 → (원래번호, ticker)
         self._src_n = {s: 0 for s in self._policies}  # src 별 낸 주문 수 (성공분)
         probe = clock.now()
         self._start_dt = {s: _at(E, p.start, probe) for s, p in self._policies.items()}
@@ -378,6 +379,7 @@ class Engine:
             return
         if not self._refresh(now):
             return
+        self._retry_cancels()
         rows = self._io.day_rows()
         ub_eff = dict(self.ub or {})
         for no in self._sent:
@@ -406,7 +408,7 @@ class Engine:
         if now >= self._finish_dt and not self.finished_leftover:
             self.finished_leftover = True
             self._finish_leftover()
-        if now >= self._finish_dt:
+        if now >= self._finish_dt and not self._pending_cancel:
             late = {(self.cands.get(t) or {}).get("src") for t in self.watching}
             late = {s for s in late if s in self._end_dt and self._end_dt[s] > self._finish_dt}
             if not late or all(now >= self._end_dt[s] for s in late):
@@ -496,6 +498,37 @@ class Engine:
                 out.append((orig, t, s))
         return out
 
+    def _buy_cancel_ok(self, no: str, t: str) -> None:
+        """매수 취소 확인 공통 처리 — _sent 정리 + 체결 0 이면 st1 cancelled."""
+        nno = normalize_order_no(no)
+        self._sent.pop(nno, None)
+        self._sent_info.pop(nno, None)
+        if ((self.bf.get(nno) or {}).get("qty") or 0) == 0:
+            self._io.update(t, st1="cancelled")
+
+    def _buy_cancel_fail(self, no: str, t: str) -> None:
+        """매수 취소 미확인 — 재시도 대기 등록. stats errors 는 처음 한 번만."""
+        nno = normalize_order_no(no)
+        if nno not in self._pending_cancel:
+            self._pending_cancel[nno] = (no, t)
+            self.stats["errors"].append(f"{t} 매수 취소 미확인 — 다음 바퀴 재시도")
+
+    def _retry_cancels(self) -> None:
+        """_pending_cancel 재시도. ub·_sent 둘 다 없으면 끝난 걸로 보고 제거."""
+        if not self._pending_cancel:
+            return
+        api = self._close_api()
+        for nno, (orig, t) in list(self._pending_cancel.items()):
+            if nno not in (self.ub or {}) and nno not in self._sent:
+                del self._pending_cancel[nno]
+                continue
+            ok = chase_engine.cancel_confirmed(api, orig, t, side="buy")
+            print(f"{self._tag} 매수취소 재시도 {t} → {'확인' if ok else '미확인'}",
+                  flush=True)
+            if ok:
+                del self._pending_cancel[nno]
+                self._buy_cancel_ok(orig, t)
+
     def _on_slots_full(self, rows: list[dict]) -> None:
         """체결 자리 가득 참 (한 번만): 감시 중단 + cancel_on_full src 미체결 매수 취소."""
         self.slots_full = True
@@ -525,10 +558,9 @@ class Engine:
             print(f"{self._tag} 자리{self._max_slots} 취소 {t} {no} → {'확인' if ok else '미확인'}",
                   flush=True)
             if ok:
-                self._sent.pop(normalize_order_no(no), None)
-                self._sent_info.pop(normalize_order_no(no), None)
-            if ok and ((self.bf.get(normalize_order_no(no)) or {}).get("qty") or 0) == 0:
-                self._io.update(t, st1="cancelled")
+                self._buy_cancel_ok(no, t)
+            else:
+                self._buy_cancel_fail(no, t)
 
     def _try_buys(self, now: datetime, used: int) -> None:
         """닿으면 매수. priority 순, used + 이번 바퀴 성공분 < max_slots 일 때만.
@@ -613,10 +645,9 @@ class Engine:
             ok = chase_engine.cancel_confirmed(api, no, t, side="buy")
             print(f"{self._tag} {hhmm} {lbl} 매수취소 {t} → {'확인' if ok else '미확인'}", flush=True)
             if ok:
-                self._sent.pop(normalize_order_no(no), None)
-                self._sent_info.pop(normalize_order_no(no), None)
-            if ok and ((self.bf.get(normalize_order_no(no)) or {}).get("qty") or 0) == 0:
-                self._io.update(t, st1="cancelled")
+                self._buy_cancel_ok(no, t)
+            else:
+                self._buy_cancel_fail(no, t)
         for t in [t for t in self.watching if (self.cands.get(t) or {}).get("src") == src]:
             self.watching.discard(t)
 
@@ -641,8 +672,9 @@ class Engine:
             if delta > 0 and fp:
                 if src in self._closed_srcs:
                     trad_fresh = self._io.tradable()
-                    if trad_fresh is not None:
-                        self.trad = trad_fresh
+                    if trad_fresh is None:
+                        continue
+                    self.trad = trad_fresh
                     q = min(delta, (self.trad or {}).get(t, 0))
                     if q <= 0:
                         continue
@@ -690,10 +722,9 @@ class Engine:
             print(f"{self._tag} [{self._label.get(s, '')}] {hhmm} 매수취소 {t} → "
                   f"{'확인' if ok else '미확인'}", flush=True)
             if ok:
-                self._sent.pop(nno, None)
-                self._sent_info.pop(nno, None)
-            if ok and ((self.bf.get(nno) or {}).get("qty") or 0) == 0:
-                self._io.update(t, st1="cancelled")
+                self._buy_cancel_ok(no, t)
+            else:
+                self._buy_cancel_fail(no, t)
         for r in rows:
             if r.get("src") not in srcs or not r.get("ord1"):
                 continue
@@ -705,10 +736,9 @@ class Engine:
                 print(f"{self._tag} [{label}] {hhmm} 매수취소 {t} → {'확인' if ok else '미확인'}",
                       flush=True)
                 if ok:
-                    self._sent.pop(normalize_order_no(no), None)
-                    self._sent_info.pop(normalize_order_no(no), None)
-                if ok and ((self.bf.get(normalize_order_no(no)) or {}).get("qty") or 0) == 0:
-                    self._io.update(t, st1="cancelled")
+                    self._buy_cancel_ok(no, t)
+                else:
+                    self._buy_cancel_fail(no, t)
             confirmed = True
             for o in ords(r):
                 if normalize_order_no(o) not in self.us:
@@ -734,6 +764,7 @@ class Engine:
                 self.bf = bf_fresh
             fq = (self.bf.get(normalize_order_no(no)) or {}).get("qty") or 0
             sold_q, _ = sold(r, self.sf)
+            self.tp_sold[t] = sold_q
             q = min(fq - sold_q, (self.trad or {}).get(t, 0))
             if q <= 0:
                 continue
