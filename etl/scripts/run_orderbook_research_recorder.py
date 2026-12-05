@@ -1,4 +1,5 @@
 """호가·체결 리서치 녹화기 — 직전 거래일 거래량 탑30 + 지수 ETF 6종의 0B+0D를 08:30~20:00 녹화.
+되돌림 후보 파일(rebound_cand_<날짜>.csv)과 감시 후보 파일(rebound_watch_<날짜>.csv, 장 초반·역발상)의 종목도 60초마다 읽어 더한다.
 
 설계: docs/done/PLAN_ORDERBOOK_RESEARCH_RECORDING.md §4·§5·§6.
 실행 (etl/ 에서): uv run python scripts/run_orderbook_research_recorder.py [--date YYYYMMDD]
@@ -185,9 +186,13 @@ def cand_path(out_dir: Path, date: str) -> Path:
     return Path(out_dir) / f"rebound_cand_{date}.csv"
 
 
+def watch_cand_path(out_dir: Path, date: str) -> Path:
+    return Path(out_dir) / f"rebound_watch_{date}.csv"
+
+
 def read_rebound_cand(path) -> list[tuple[str, str]]:
     """되돌림 후보 csv(헤더 code,src) → [(code, "rebound_<src>")]. 파일 없음·읽기 오류·헤더 불일치 → [].
-    code 가 CODE_RE 불일치이거나 src 가 {"H","F","V3"} 밖인 행은 건너뜀. 순서 유지, (code, tag) 중복 제거."""
+    code 가 CODE_RE 불일치이거나 src 가 {"H","F","V3","EARLY","REV"} 밖인 행은 건너뜀. 순서 유지, (code, tag) 중복 제거."""
     try:
         p = Path(path)
     except Exception:
@@ -210,7 +215,7 @@ def read_rebound_cand(path) -> list[tuple[str, str]]:
                 src = row[1].strip()
                 if not CODE_RE.match(code):
                     continue
-                if src not in ("H", "F", "V3"):
+                if src not in ("H", "F", "V3", "EARLY", "REV"):
                     continue
                 pair = (code, f"rebound_{src}")
                 if pair not in seen_local:
@@ -219,6 +224,30 @@ def read_rebound_cand(path) -> list[tuple[str, str]]:
             return out
     except Exception:
         return []
+
+
+def read_cand_files(paths) -> list[tuple[str, str]]:
+    """후보 csv 여러 개를 paths 순서대로 읽어 합친다. 없는 파일은 건너뜀.
+    (code, tag) 중복은 처음 것 유지. 예외를 밖으로 던지지 않는다."""
+    try:
+        items = list(paths or [])
+    except Exception:
+        return []
+    out: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for p in items:
+        try:
+            pairs = read_rebound_cand(p) or []
+        except Exception:
+            continue
+        try:
+            for pair in pairs:
+                if pair not in seen:
+                    seen.add(pair)
+                    out.append(pair)
+        except Exception:
+            continue
+    return out
 
 
 def start_tags(top_codes: list[str]) -> list[tuple[str, str]]:
@@ -1130,7 +1159,7 @@ def _run(date: str, today: str) -> int:
             if datetime.now(KST).time() >= WINDOW_END:
                 return _pre_stop(watch, date, "window_end")
     db_path = OUT_DIR / f"orderbook_raw_{date}.sqlite3"
-    res = asyncio.run(run_recording(date=date, codes=codes, db_path=db_path, watch=watch, tags=tags, cand_file=cand_path(OUT_DIR, date)))
+    res = asyncio.run(run_recording(date=date, codes=codes, db_path=db_path, watch=watch, tags=tags, cand_file=(cand_path(OUT_DIR, date), watch_cand_path(OUT_DIR, date)), read_cand_fn=read_cand_files))
     try:
         watch.stop()
     except Exception:
