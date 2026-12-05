@@ -1382,7 +1382,7 @@
       "id": "f0a18dd0-ba56-49f6-88e4-d6f1efac02f1",
       "name": "orderbook-recorder",
       "description": "Mon-Fri 08:44 and 14:59; orderbook snapshot recorder (08:45-10:00, 15:00-15:30, KRX 0D 1s grid, no orders)",
-      "enabled": true,
+      "enabled": false,
       "schedule": {
         "kind": "cron",
         "expr": "44 8 * * 1-5",
@@ -1390,9 +1390,9 @@
       },
       "instructionFile": "ops/batches/orderbook-recorder.md",
       "timeoutSeconds": 5400,
-      "runNote": "Windows Task Scheduler is authoritative. Moved into the registry 2026-10-17 (was registered outside it). Second trigger Mon-Fri 14:59.",
+      "runNote": "Windows Task Scheduler is authoritative. Moved into the registry 2026-10-17 (was registered outside it). Second trigger Mon-Fri 14:59. Disabled 2026-12-05 (user): symbols come from the stopped close-bet strategy; morning symbols are already covered by orderbook-research-recorder.",
       "windowsTask": {
-        "enabled": true,
+        "enabled": false,
         "taskPath": "\\new-etf_insight\\",
         "taskName": "orderbook-recorder",
         "xmlFile": "ops/scheduled-tasks/orderbook-recorder.xml",
