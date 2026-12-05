@@ -27,10 +27,12 @@ from scripts.run_orderbook_research_recorder import (
     open_day_db,
     parse_real,
     pick_codes,
+    read_cand_files,
     read_rebound_cand,
     rotate_if_short,
     run_recording,
     start_tags,
+    watch_cand_path,
     with_etfs,
     _wait_backoff,
 )
@@ -833,6 +835,35 @@ class ReadReboundCandCase(_TmpCase):
         self.assertEqual(
             read_rebound_cand(dup),
             [("005930", "rebound_H"), ("000660", "rebound_F")],
+        )
+
+    def test_read_rebound_cand_early_rev(self):
+        p = self.tmp / "w.csv"
+        p.write_text("code,src\n005930,EARLY\n000660,REV\n035720,X\n", encoding="utf-8")
+        self.assertEqual(
+            read_rebound_cand(p),
+            [("005930", "rebound_EARLY"), ("000660", "rebound_REV")],
+        )
+
+    def test_read_cand_files(self):
+        a = self.tmp / "a.csv"
+        b = self.tmp / "b.csv"
+        a.write_text("code,src\n005930,H\n000660,REV\n", encoding="utf-8")
+        b.write_text("code,src\n000660,REV\n035720,EARLY\n", encoding="utf-8")
+        self.assertEqual(
+            read_cand_files([a, self.tmp / "nope.csv"]),
+            [("005930", "rebound_H"), ("000660", "rebound_REV")],
+        )
+        self.assertEqual(
+            read_cand_files([a, b]),
+            [("005930", "rebound_H"), ("000660", "rebound_REV"),
+             ("035720", "rebound_EARLY")],
+        )
+
+    def test_watch_cand_path(self):
+        self.assertEqual(
+            watch_cand_path(self.tmp, "20261013"),
+            self.tmp / "rebound_watch_20261013.csv",
         )
 
 
