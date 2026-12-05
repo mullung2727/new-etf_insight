@@ -984,8 +984,10 @@ class CandLoopCase(_TmpCase):
         self.assertIn(b, last_items)
         self.assertIn((b, "rebound_F"), self._codes_rows(db))
 
-    def test_cap_100(self):
-        base = [f"{i:06d}" for i in range(1, 100)]
+    def test_cap_max_codes(self):
+        import scripts.run_orderbook_research_recorder as rec
+
+        base = [f"{i:06d}" for i in range(1, rec.MAX_CODES)]
         db = self.tmp / "day.sqlite3"
         cand = self.tmp / "rebound_cand_20261013.csv"
         cand.write_text(
@@ -1010,10 +1012,10 @@ class CandLoopCase(_TmpCase):
         )
         regs = _reg_frames(wss)
         self.assertEqual(len(regs), 2)
-        self.assertEqual(len(regs[0]["data"][0]["item"]), 99)
+        self.assertEqual(len(regs[0]["data"][0]["item"]), rec.MAX_CODES - 1)
         self.assertEqual(regs[1]["data"][0]["item"], ["900001"])
         rows = self._codes_rows(db)
-        self.assertEqual(len(rows), 100)
+        self.assertEqual(len(rows), rec.MAX_CODES)
         self.assertIn(("900001", "rebound_F"), rows)
         self.assertNotIn(("900002", "rebound_F"), rows)
         self.assertNotIn(("900003", "rebound_F"), rows)
