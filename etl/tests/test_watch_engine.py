@@ -1031,5 +1031,138 @@ class CloseRetryMktCancelSkipTest(unittest.TestCase):
                                  ("sell", "222222", 10, None)])
 
 
+class CloseFillsFallbackTest(unittest.TestCase):
+    def test_buy_fills_none_uses_cache_and_markets(self):
+        io = FakeIO(rows=[_row("111111", q1=50)],
+                    bf={"B_111111": {"qty": 50, "price": 8000}},
+                    trad={"111111": 50})
+        policies = {"A": _pol(tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111", qty=50)], policies, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.step(_at(13, 5))  # 익절 50
+        r = io.day_rows()[0]
+        io.us[norm(r["sell_ord"])] = {"ticker": "111111", "oso_qty": 50}
+        eng.step(_at(13, 44, 50))  # 직전 fresh — self.bf 캐시
+        self.assertIsNotNone(eng.bf)
+        orig_fills = io.fills
+
+        def fills_none_buy(side):
+            if side == "buy":
+                return None
+            return orig_fills(side)
+
+        with patch.object(io, "fills", side_effect=fills_none_buy):
+            eng.step(_at(13, 45))  # 정리(cache): 익절취소 확인, fills buy None → 캐시 사용
+        mkts = [c for c in io.calls if c[0] == "sell" and c[3] is None]
+        self.assertEqual(len(mkts), 1)
+        self.assertEqual(mkts[0][1:3], ("111111", 50))
+        self.assertFalse(any("매수 체결 조회 실패 — 시장가 안 냄" in e
+                             for e in eng.stats["errors"]))
+        self.assertEqual(eng._close_pending, {})
+
+
+class CloseFillsNoCacheTest(unittest.TestCase):
+    def test_buy_fills_none_without_cache_blocks(self):
+        io = FakeIO(rows=[_row("111111", q1=50)],
+                    bf={"B_111111": {"qty": 50, "price": 8000}},
+                    trad={"111111": 50})
+        policies = {"A": _pol(tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111", qty=50)], policies, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.step(_at(13, 5))  # 익절 50, fresh — 캐시 생김
+        eng.bf = None  # 캐시 없음 시뮬레이션
+        r = io.day_rows()[0]
+        io.us[norm(r["sell_ord"])] = {"ticker": "111111", "oso_qty": 50}
+        orig_fills = io.fills
+
+        def fills_none_buy(side):
+            if side == "buy":
+                return None
+            return orig_fills(side)
+
+        with patch.object(io, "fills", side_effect=fills_none_buy):
+            ok = eng._close_srcs({"A"}, io.day_rows(), "13:45")
+        self.assertFalse(ok)
+        mkts = [c for c in io.calls if c[0] == "sell" and c[3] is None]
+        self.assertEqual(mkts, [])
+        self.assertTrue(any("매수 체결 조회 실패 — 시장가 안 냄" in e
+                            for e in eng.stats["errors"]))
+        # False → step 흐름에선 _close_pending 남음: retry 경로에서도 pop 안 됨
+        eng._close_pending = {"A": "13:45"}
+        eng._fresh = True
+        eng._close_try_at = None
+        with patch.object(io, "fills", side_effect=fills_none_buy):
+            eng._retry_pending_close(_at(13, 45, 1))
+        self.assertEqual(eng._close_pending, {"A": "13:45"})
+        mkts2 = [c for c in io.calls if c[0] == "sell" and c[3] is None]
+        self.assertEqual(mkts2, [])
+
+
+class ClosePendingFastRetryTest(unittest.TestCase):
+    def test_refresh_fail_still_retries_after_2s_not_after_1s(self):
+        io = FakeIO(rows=[_row("111111", q1=50)],
+                    bf={"B_111111": {"qty": 50, "price": 8000}},
+                    trad={"111111": 50})
+        policies = {"A": _pol(tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111", qty=50)], policies, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.step(_at(13, 5))  # 익절 50
+        r = io.day_rows()[0]
+        io.us[norm(r["sell_ord"])] = {"ticker": "111111", "oso_qty": 50}
+        eng.step(_at(13, 44, 50))  # 직전 fresh
+        with patch.object(we.chase_engine, "cancel_confirmed",
+                          side_effect=[False, True]) as cc:
+            eng.step(_at(13, 45))  # 첫 정리: 취소 미확인 → 대기
+            self.assertEqual(eng._close_pending, {"A": "13:45"})
+            self.assertEqual(cc.call_count, 1)
+            self.assertEqual(len([c for c in io.calls if c[0] == "sell"]), 1)
+            eng.step(_at(13, 45, 1))  # 1초 뒤: 재시도 안 함
+            self.assertEqual(cc.call_count, 1)
+            self.assertEqual(len([c for c in io.calls if c[0] == "sell"]), 1)
+            self.assertEqual(eng._close_pending, {"A": "13:45"})
+            # 2초 뒤: refresh 실패해도 재시도 → 시장가
+            eng.state.set_poke()  # fresh 강제 → unfilled buy None 으로 실패
+            orig_unfilled = io.unfilled
+
+            def unfilled_fail_buy(side):
+                if side == "buy":
+                    return None
+                return orig_unfilled(side)
+
+            with patch.object(io, "unfilled", side_effect=unfilled_fail_buy):
+                eng.step(_at(13, 45, 2))
+            self.assertEqual(cc.call_count, 2)
+            sells = [c for c in io.calls if c[0] == "sell"]
+            self.assertEqual(sells[-1], ("sell", "111111", 50, None))
+            self.assertEqual(len(sells), 2)
+            self.assertEqual(eng._close_pending, {})
+
+
+class CloseTradableNoneStillBlocksTest(unittest.TestCase):
+    def test_tradable_none_blocks_despite_cache(self):
+        io = FakeIO(rows=[_row("111111", q1=50)],
+                    bf={"B_111111": {"qty": 50, "price": 8000}},
+                    trad={"111111": 50})
+        policies = {"A": _pol(tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111", qty=50)], policies, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.step(_at(13, 5))  # 익절 50
+        r = io.day_rows()[0]
+        io.us[norm(r["sell_ord"])] = {"ticker": "111111", "oso_qty": 50}
+        eng.step(_at(13, 44, 50))  # fresh — trad 캐시 생김
+        self.assertIsNotNone(eng.trad)
+        with patch.object(io, "tradable", return_value=None):
+            eng.step(_at(13, 45))  # 정리(cache): tradable None → 차단
+        mkts = [c for c in io.calls if c[0] == "sell" and c[3] is None]
+        self.assertEqual(mkts, [])
+        self.assertEqual(eng._close_pending, {"A": "13:45"})
+        self.assertTrue(any("매도가능 조회 실패 — 시장가 안 냄" in e
+                            for e in eng.stats["errors"]))
+
+
 if __name__ == "__main__":
     unittest.main()

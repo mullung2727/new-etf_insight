@@ -52,6 +52,7 @@ __all__ = ["SrcPolicy", "Engine", "Clock", "WatchState", "CloseApi", "feed_line"
 
 STEP_S = 0.5
 FILL_INTERVAL_S = 30.0
+CLOSE_RETRY_S = 2.0
 SSE_RETRY_S = 2.0
 SENT_TTL_S = 60.0
 REFRESH_FAIL_QUIT_S = 300.0
@@ -285,6 +286,7 @@ class Engine:
         self._close_groups = sorted(by_at.items())  # [(close_at, [src...])] 시각순. 같은 시각은 한 번에
         self._closed_srcs: set[str] = set()
         self._close_pending: dict[str, str] = {}  # 정리 ② 조회 실패 재시도 대기 — src → hhmm
+        self._close_try_at = None  # 마지막 남은-정리 시도 시각
         self._close_hh = min((int(hms[:2]) for hms, _ in self._close_groups), default=None)
         self._finish_dt = _at(E, finish_at, probe)
         self._finish_hhmm = finish_at[:5]
@@ -380,6 +382,8 @@ class Engine:
         if self.done:
             return
         if not self._refresh(now):
+            if self._close_pending:
+                self._retry_pending_close(now)
             return
         if self._fresh:
             self._retry_cancels()
@@ -408,17 +412,11 @@ class Engine:
             if not self._close_srcs(set(srcs), rows, hms[:5]):
                 for s in srcs:
                     self._close_pending[s] = hms[:5]
+                self._close_try_at = now
             rows = self._io.day_rows()
-        if self._fresh and self._close_pending:
+        if self._close_pending and (self._fresh or self._close_try_at is None or (now - self._close_try_at).total_seconds() >= CLOSE_RETRY_S):
+            self._retry_pending_close(now)
             rows = self._io.day_rows()
-            by_hhmm: dict[str, set[str]] = {}
-            for s, hh in list(self._close_pending.items()):
-                by_hhmm.setdefault(hh, set()).add(s)
-            for hh, grp in by_hhmm.items():
-                if self._close_srcs(set(grp), rows, hh):
-                    for s in grp:
-                        self._close_pending.pop(s, None)
-                rows = self._io.day_rows()
         self._track_sells(rows)
         if now >= self._finish_dt and not self.finished_leftover:
             self.finished_leftover = True
@@ -431,6 +429,20 @@ class Engine:
                 if self.finished_leftover:
                     self._finish_leftover()
                 self.done = True
+
+    def _retry_pending_close(self, now: datetime) -> None:
+        if not (self._close_pending and (self._fresh or self._close_try_at is None or (now - self._close_try_at).total_seconds() >= CLOSE_RETRY_S)):
+            return
+        self._close_try_at = now
+        rows = self._io.day_rows()
+        by_hhmm: dict[str, set[str]] = {}
+        for s, hh in list(self._close_pending.items()):
+            by_hhmm.setdefault(hh, set()).add(s)
+        for hh, grp in by_hhmm.items():
+            if self._close_srcs(set(grp), rows, hh):
+                for s in grp:
+                    self._close_pending.pop(s, None)
+            rows = self._io.day_rows()
 
     def _refresh(self, now: datetime, force: bool = False) -> bool:
         """poke(00 이벤트)거나 마지막 조회 후 일정 시간 지났으면 체결·미체결·잔고 조회.
@@ -780,12 +792,21 @@ class Engine:
         if trad is None:
             self._err("매도가능 조회 실패 — 시장가 안 냄")
             return False
+        # 정리 시각엔 매수 마감·미체결 매수 취소 뒤라 매수 체결은 안 바뀜. 매도 쪽 오래된 값은 min(..., trad) 의 새 매도가능 수량이 상한이라 초과 매도 없음.
         if bf is None:
-            self._err("매수 체결 조회 실패 — 시장가 안 냄")
-            return False
+            if self.bf is not None:
+                bf = self.bf
+                print(f"{self._tag} 매수 체결 조회 실패 — 직전 값 사용", flush=True)
+            else:
+                self._err("매수 체결 조회 실패 — 시장가 안 냄")
+                return False
         if sf is None:
-            self._err("매도 체결 조회 실패 — 시장가 안 냄")
-            return False
+            if self.sf is not None:
+                sf = self.sf
+                print(f"{self._tag} 매도 체결 조회 실패 — 직전 값 사용", flush=True)
+            else:
+                self._err("매도 체결 조회 실패 — 시장가 안 냄")
+                return False
         self.trad, self.bf, self.sf = trad, bf, sf
         for r in rows:
             if r.get("src") not in srcs or not r.get("ord1"):
