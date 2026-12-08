@@ -792,10 +792,12 @@ class Engine:
         if trad is None:
             self._err("매도가능 조회 실패 — 시장가 안 냄")
             return False
-        # 정리 시각엔 매수 마감·미체결 매수 취소 뒤라 매수 체결은 안 바뀜. 매도 쪽 오래된 값은 min(..., trad) 의 새 매도가능 수량이 상한이라 초과 매도 없음.
+        # 매도 쪽 오래된 값은 min(..., trad) 의 새 매도가능 수량이 상한이라 초과 매도 없음. 캐시는 30초까지 묵을 수 있어 새 체결 누락 가능 → 새 조회 성공 전엔 정리 완료로 안 침.
+        used_cache = False
         if bf is None:
             if self.bf is not None:
                 bf = self.bf
+                used_cache = True
                 print(f"{self._tag} 매수 체결 조회 실패 — 직전 값 사용", flush=True)
             else:
                 self._err("매수 체결 조회 실패 — 시장가 안 냄")
@@ -803,6 +805,7 @@ class Engine:
         if sf is None:
             if self.sf is not None:
                 sf = self.sf
+                used_cache = True
                 print(f"{self._tag} 매도 체결 조회 실패 — 직전 값 사용", flush=True)
             else:
                 self._err("매도 체결 조회 실패 — 시장가 안 냄")
@@ -825,7 +828,7 @@ class Engine:
                 continue
             if self._market_sell(r, t, q, label, f"{hhmm} 시장가"):
                 self.stats["closed"].append(t)
-        if unconfirmed:
+        if unconfirmed or used_cache:
             return False
         return True
 

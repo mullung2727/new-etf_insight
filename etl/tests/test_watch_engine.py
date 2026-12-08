@@ -1059,7 +1059,49 @@ class CloseFillsFallbackTest(unittest.TestCase):
         self.assertEqual(mkts[0][1:3], ("111111", 50))
         self.assertFalse(any("매수 체결 조회 실패 — 시장가 안 냄" in e
                              for e in eng.stats["errors"]))
+        self.assertEqual(eng._close_pending, {"A": "13:45"})  # 캐시 사용 → 완료로 안 침
+        eng.step(_at(13, 45, 2))  # 2초 뒤 fills 정상 → pending 비고 추가 시장가 없음
+        mkts2 = [c for c in io.calls if c[0] == "sell" and c[3] is None]
+        self.assertEqual(mkts2, mkts)  # 이미 낸 종목 중복 없음
         self.assertEqual(eng._close_pending, {})
+
+
+class CloseCacheMissingFillTest(unittest.TestCase):
+    def test_cache_missing_fill_stays_pending_then_markets(self):
+        io = FakeIO(rows=[_row("111111", q1=50)],
+                    bf={},
+                    trad={"111111": 50})
+        policies = {"A": _pol(tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111", qty=50)], policies, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.step(_at(13, 5))  # fresh — bf 캐시(체결 0)
+        self.assertEqual(eng.bf, {})
+        eng.step(_at(13, 44, 50))  # 직전 fresh — 캐시 유지
+        io.bf = {"B_111111": {"qty": 50, "price": 8000}}  # 캐시 이후 새 체결 50주
+        orig_fills = io.fills
+
+        def fills_none_buy(side):
+            if side == "buy":
+                return None
+            return orig_fills(side)
+
+        with patch.object(io, "fills", side_effect=fills_none_buy):
+            eng.step(_at(13, 45))  # 정리(cache): buy None → 캐시(0주) 사용
+        mkts = [c for c in io.calls if c[0] == "sell" and c[3] is None]
+        self.assertEqual(mkts, [])  # 시장가 없음
+        self.assertEqual(eng._close_pending, {"A": "13:45"})
+        with patch.object(io, "fills", side_effect=fills_none_buy):
+            eng.step(_at(13, 50))  # finish 바퀴도 실패 → done 안 됨
+        self.assertEqual(eng._close_pending, {"A": "13:45"})
+        self.assertFalse(eng.done)
+        self.assertEqual([c for c in io.calls if c[0] == "sell" and c[3] is None], [])
+        eng.step(_at(13, 50, 2))  # 2초 뒤 fills 정상 → 시장가 50주
+        mkts2 = [c for c in io.calls if c[0] == "sell" and c[3] is None]
+        self.assertEqual(mkts2, [("sell", "111111", 50, None)])
+        self.assertEqual(eng._close_pending, {})
+        eng.step(_at(13, 51))  # 이후 done 가능
+        self.assertTrue(eng.done)
 
 
 class CloseFillsNoCacheTest(unittest.TestCase):
