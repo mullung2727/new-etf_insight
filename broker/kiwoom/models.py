@@ -25,6 +25,7 @@ class Side(str, Enum):
 class OrderType(str, Enum):
     limit = "limit"     # 지정가 (price required)
     market = "market"   # 시장가 (price ignored)
+    ioc = "ioc"         # 지정가 IOC (price required, 즉시 체결분 외 자동 취소)
 
 
 class OrderRequest(_Base):

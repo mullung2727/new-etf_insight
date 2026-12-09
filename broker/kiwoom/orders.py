@@ -22,6 +22,7 @@ def _config() -> Config:
 # Kiwoom 매매구분 (trade type) codes.
 _TRDE_LIMIT = "0"   # 지정가
 _TRDE_MARKET = "3"  # 시장가
+_TRDE_IOC = "10"    # 보통(IOC)
 
 
 def _est_price(symbol: str) -> int | None:
@@ -57,7 +58,13 @@ def place_order(
         "stk_cd": req.symbol,
         "ord_qty": str(req.qty),
         "ord_uv": "" if market else str(req.price),
-        "trde_tp": _TRDE_MARKET if market else _TRDE_LIMIT,
+        "trde_tp": (
+            _TRDE_MARKET
+            if market
+            else _TRDE_IOC
+            if req.order_type == OrderType.ioc
+            else _TRDE_LIMIT
+        ),
     }
     res = request(api_id, tr.EP_ORDR, body)
     data = res.data
