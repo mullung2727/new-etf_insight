@@ -19,11 +19,15 @@ $extraFile = $env:US_EARLY_EXTRA_TICKERS
 if (-not $extraFile) {
   $extraFile = "C:\Users\mullu\.openclaw\workspace\etl\new-etf_insight\research\private\us_oas\early_tickers.txt"
 }
+# Sync extra list from latest 426030 holdings (>=3%) before fetching; failure keeps the existing list.
 if ($extraFile -and (Test-Path $extraFile)) {
+  $ErrorActionPreference = "Continue"
+  & ".venv\Scripts\python.exe" -m research.private.us_oas.signal_v38 --sync-early $extraFile *> $log
+  $ErrorActionPreference = "Stop"
   $extraArgs = @("--extra-tickers-file", $extraFile)
 }
 $ErrorActionPreference = "Continue"
-& ".venv\Scripts\python.exe" "scripts\build_us_early.py" @extraArgs *> $log
+& ".venv\Scripts\python.exe" "scripts\build_us_early.py" @extraArgs *>> $log
 $code = $LASTEXITCODE
 $ErrorActionPreference = "Stop"
 
