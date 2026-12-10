@@ -234,13 +234,14 @@ def pullback_limit_price(current_price: int, upper_limit: int) -> int:
 def pullback_limit_order(
     broker_url: str, ticker: str, qty: int, price: int, source: str, dry_run: bool,
     *, now: Any | None = None, exchange: str | None = None,
+    order_type: str = "limit",
 ) -> dict[str, Any]:
     """눌림목 프로세스 전용 지정가 주문. 공용 주문 helper의 동작은 변경하지 않는다.
 
     exchange: 안 넘기면 body 에 넣지 않는다(broker 기본 SOR). 엔벌로프 장전 동시호가는 "KRX".
     """
     body = {"symbol": ticker, "side": "buy", "qty": qty, "price": price,
-            "order_type": "limit", "source": source}
+            "order_type": order_type, "source": source}
     if exchange:
         body["exchange"] = exchange
     if dry_run:

@@ -1206,5 +1206,236 @@ class CloseTradableNoneStillBlocksTest(unittest.TestCase):
                             for e in eng.stats["errors"]))
 
 
+class IocFakeIO(FakeIO):
+    """IOC 테스트용 — buy 가 ioc 키워드를 받는다."""
+
+    def buy(self, t, qty, price, ioc=False):
+        self.calls.append(("buy", t, qty, price, ioc))
+        return dict(self.buy_res.get(t) or
+                    {"order_no": f"B_{t}", "status": "submitted", "message": ""})
+
+
+class IocRepeatTest(unittest.TestCase):
+    def test_partial_fill_resends_remainder_and_merges_ord1(self):
+        io = IocFakeIO()
+        io.buy_res = {"111111": {"order_no": "A", "status": "submitted",
+                                 "message": ""}}
+        policies = {"A": _pol(ioc=True, tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111", "A", limit=5000, qty=10)],
+                        policies, io, FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        eng.step(_at(13, 5))
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 5000, True)])
+        self.assertIn("111111", eng.watching)
+        io.bf = {"A": {"qty": 6, "price": 4900}}
+        io.buy_res = {"111111": {"order_no": "B", "status": "submitted",
+                                 "message": ""}}
+        eng.step(_at(13, 5, 31))
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 5000, True),
+                          ("buy", "111111", 4, 5000, True)])
+        self.assertEqual(io.day_rows()[0]["ord1"], "A,B")
+        io.bf["B"] = {"qty": 4, "price": 4950}
+        eng.step(_at(13, 6, 2))
+        r = io.day_rows()[0]
+        self.assertEqual(r["fq1"], 10)
+        self.assertEqual(r["fp1"], 4920.0)
+
+    def test_no_resend_before_fresh_refresh(self):
+        io = IocFakeIO()
+        policies = {"A": _pol(ioc=True)}
+        eng = we.Engine(E, URL, [_cand("111111", "A")],
+                        policies, io, FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        t0 = _at(13, 5)
+        eng.step(t0)
+        eng.step(t0 + timedelta(seconds=0.5))  # 확정 전 — 재송신 없음
+        self.assertEqual(len([c for c in io.calls if c[0] == "buy"]), 1)
+
+    def test_zero_fill_frees_slot_and_cancels_row(self):
+        io = IocFakeIO()
+        policies = {"A": _pol(ioc=True, tp_mult=1.04)}
+        cands = [_cand("111111", "A")] + [_cand(t, "A") for t in
+                                          ("222222", "333333", "444444")]
+        eng = we.Engine(E, URL, cands, policies, io, FakeClock(_at(13, 5)),
+                        max_slots=3, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        eng.step(_at(13, 5))
+        self.assertEqual(len([c for c in io.calls if c[0] == "buy"]), 1)
+        eng.state.update_px("111111", 6000)
+        for t in ("222222", "333333", "444444"):
+            eng.state.update_px(t, 5000)
+        eng.step(_at(13, 5, 31))
+        buys = [c for c in io.calls if c[0] == "buy"]
+        self.assertEqual([b[1] for b in buys],
+                         ["111111", "222222", "333333", "444444"])
+        by_t = {r["ticker"]: r for r in io.day_rows()}
+        self.assertEqual(by_t["111111"]["st1"], "cancelled")
+
+    def test_day_budget_caps_first_ioc_qty(self):
+        io = IocFakeIO(rows=[_row("999999", src="H", q1=400, e1=10000,
+                                  ord1="H1", st1="submitted")])
+        policies = {"H": _pol(), "A": _pol(ioc=True)}
+        eng = we.Engine(E, URL, [_cand("111111", "A", limit=10000, qty=600)],
+                        policies, io, FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        day_budget=9_000_000)
+        eng.state.update_px("111111", 10000)
+        eng.step(_at(13, 5))
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 500, 10000, True)])
+
+    def test_repeats_ignore_max_orders(self):
+        io = IocFakeIO()
+        policies = {"A": _pol(ioc=True, max_orders=2)}
+        eng = we.Engine(E, URL, [_cand("111111", "A"), _cand("222222", "A")],
+                        policies, io, FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        times = [_at(13, 5), _at(13, 5, 31), _at(13, 6, 2), _at(13, 6, 33)]
+        for i, now in enumerate(times, start=1):
+            io.buy_res = {"111111": {"order_no": f"A{i}", "status": "submitted",
+                                      "message": ""}}
+            eng.step(now)
+            io.bf[f"A{i}"] = {"qty": 2, "price": 4900}
+        buys1 = [c for c in io.calls if c[0] == "buy" and c[1] == "111111"]
+        self.assertEqual(len(buys1), 4)  # 첫 송신 + 재송신 3번
+        self.assertEqual(eng._src_n["A"], 1)
+        eng.state.update_px("111111", 6000)
+        eng.state.update_px("222222", 5000)
+        eng.step(_at(13, 7, 4))
+        buys2 = [c for c in io.calls if c[0] == "buy" and c[1] == "222222"]
+        self.assertEqual(len(buys2), 1)
+
+    def test_tp_and_close_use_merged_fill_qty(self):
+        io = IocFakeIO()
+        io.buy_res = {"111111": {"order_no": "A", "status": "submitted",
+                                 "message": ""}}
+        policies = {"A": _pol(ioc=True, tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111", "A", limit=5000, qty=50)],
+                        policies, io, FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        eng.step(_at(13, 5))
+        io.bf = {"A": {"qty": 30, "price": 8000}}
+        io.buy_res = {"111111": {"order_no": "B", "status": "submitted",
+                                 "message": ""}}
+        eng.step(_at(13, 5, 31))
+        io.bf["B"] = {"qty": 20, "price": 8000}
+        eng.step(_at(13, 6, 2))
+        tps = [c for c in io.calls if c[0] == "sell" and c[3] == 8320]
+        self.assertEqual(sum(c[2] for c in tps), 50)
+        r = io.day_rows()[0]
+        for o in r["sell_ord"].split(","):
+            io.us[norm(o)] = {"ticker": "111111", "oso_qty": 50}
+        io.trad = {"111111": 50}
+        eng.step(_at(13, 45))
+        mkts = [c for c in io.calls if c[0] == "sell" and c[3] is None]
+        self.assertEqual(mkts, [("sell", "111111", 50, None)])
+
+    def test_non_ioc_default_buys_with_three_args(self):
+        io = FakeIO()  # buy(t, qty, price) 3인자만 — 키워드 오면 TypeError
+        policies = {"A": _pol()}
+        eng = we.Engine(E, URL, [_cand("111111")], policies, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        eng.step(_at(13, 5))
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 5000)])
+
+
+class IocSettleTest(unittest.TestCase):
+    def test_settle_delay_blocks_early_resend(self):
+        io = IocFakeIO()
+        io.buy_res = {"111111": {"order_no": "A", "status": "submitted",
+                                 "message": ""}}
+        policies = {"A": _pol(ioc=True, tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111", "A", limit=5000, qty=50)],
+                        policies, io, FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        t0 = _at(13, 5)
+        eng.step(t0)
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 50, 5000, True)])
+        eng.state.set_poke()  # 0.5초 뒤 강제 조회 — 체결 0 이어도 확정 전
+        eng.step(t0 + timedelta(seconds=0.5))
+        self.assertEqual(len([c for c in io.calls if c[0] == "buy"]), 1)
+        self.assertEqual(io.day_rows()[0]["st1"], "submitted")
+        io.bf = {"A": {"qty": 30, "price": 4900}}
+        io.buy_res = {"111111": {"order_no": "B", "status": "submitted",
+                                 "message": ""}}
+        eng.step(t0 + timedelta(seconds=2.5))  # 확정 조회 — 남은 20만 재송신
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 50, 5000, True),
+                          ("buy", "111111", 20, 5000, True)])
+        self.assertEqual(io.day_rows()[0]["ord1"], "A,B")
+
+    def test_inflight_poke_forces_refresh(self):
+        io = IocFakeIO()
+        policies = {"A": _pol(ioc=True)}
+        eng = we.Engine(E, URL, [_cand("111111", "A")],
+                        policies, io, FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        eng.step(_at(13, 5))
+        n = [0]
+        orig = io.fills
+
+        def counting(side):
+            n[0] += 1
+            return orig(side)
+
+        io.fills = counting
+        eng.state.update_px("111111", 6000)  # 감시 이탈 — 재송신 없이 조회만 확인
+        eng.step(_at(13, 5, 10))  # 캐시 바퀴지만 inflight 확정 전이라 poke
+        self.assertGreater(n[0], 0)
+        self.assertEqual(eng._last_fresh_at, _at(13, 5, 10))
+
+    def test_no_tp_src_zero_fill_keeps_submitted(self):
+        io = IocFakeIO()
+        policies = {"H": _pol(ioc=True)}
+        eng = we.Engine(E, URL, [_cand("111111", "H")],
+                        policies, io, FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        eng.step(_at(13, 5))
+        eng.state.update_px("111111", 6000)
+        eng.step(_at(13, 5, 31))  # 확정 조회 — 체결 0 이어도 tp 없는 src 는 손대지 않음
+        self.assertEqual(io.day_rows()[0]["st1"], "submitted")
+        self.assertEqual(len([c for c in io.calls if c[0] == "buy"]), 1)
+
+    def test_restart_appends_ord1_without_record(self):
+        make_calls = []
+
+        def make_row(c, no, st):
+            make_calls.append((c["ticker"], no))
+            return {"ticker": c["ticker"], "src": c["src"], "ord1": no,
+                    "st1": st}
+
+        io = IocFakeIO(rows=[_row("111111", "A", ord1="A", st1="submitted")])
+        io.buy_res = {"111111": {"order_no": "B", "status": "submitted",
+                                 "message": ""}}
+        policies = {"A": _pol(ioc=True, make_row=make_row)}
+        eng = we.Engine(E, URL, [_cand("111111", "A", limit=5000, qty=10)],
+                        policies, io, FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        self.assertIn("111111", eng._ioc_last)  # 재시작 시 원장 행으로 채움
+        eng.state.update_px("111111", 5000)
+        t0 = _at(13, 5)
+        eng.step(t0)  # 확정 전 — 재송신 없음
+        self.assertEqual([c for c in io.calls if c[0] == "buy"], [])
+        eng.step(t0 + timedelta(seconds=31))  # 확정 조회 — 반복 경로로 덧붙임
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 5000, True)])
+        self.assertEqual(make_calls, [])
+        self.assertEqual([c for c in io.calls if c[0] == "record"], [])
+        self.assertEqual(io.day_rows()[0]["ord1"], "A,B")
+
+
 if __name__ == "__main__":
     unittest.main()
