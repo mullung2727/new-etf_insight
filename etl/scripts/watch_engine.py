@@ -4,7 +4,7 @@ io 프로토콜 (호출자가 구현하는 객체):
   fills(side) -> {정규 주문번호: {"qty", "price"}} | None — "buy"/"sell" 체결 집계
   unfilled(side) -> {정규 주문번호: {"ticker", "oso_qty"}} | None — 미체결 목록
   tradable() -> {ticker: 수량} | None — 매도 가능 수량
-  buy(t, qty, price) -> {"order_no", "status", ...} — 지정가 매수
+  buy(t, qty, price, ioc=False) -> {"order_no", "status", ...} — 지정가 매수. ioc=True 면 broker IOC(즉시 체결분만, 나머지 자동 취소) — IOC 정책 src 에만 넘김
   sell(t, qty, price) -> 주문번호 str (빈 값이면 실패) — price None 이면 시장가
   cancel(no, t) -> bool — 취소 요청 접수 여부
   subscribe(codes) / unsubscribe_all() — 실시간 체결가 등록·해제
@@ -286,11 +286,13 @@ class Engine:
         self._ioc_srcs = {s for s, p in self._policies.items() if p.ioc}
         self._ioc_last: dict[str, datetime] = {}  # 종목 → 마지막 IOC 송신 시각
         self._ioc_inflight: dict[str, int] = {}  # 종목 → 아직 조회로 확인 안 된 마지막 송신 금액(qty×limit)
+        self._ioc_startup: set[str] = set()  # 재시작 때 원장에 있던 IOC 종목 — 확정 조회 전 예산 지출 금지용
         self._last_fresh_at = None  # _refresh 가 broker 를 실제 조회해 성공한 시각
         probe = clock.now()
         for r in io.day_rows() or []:  # 재시작 덮어쓰기 방지 — 원장 IOC 행은 반복 경로로 (ord1 덧붙임)
             if r.get("src") in self._ioc_srcs and r.get("ord1") and r.get("ticker"):
                 self._ioc_last[r["ticker"]] = probe
+                self._ioc_startup.add(r["ticker"])
         self._start_dt = {s: _at(E, p.start, probe) for s, p in self._policies.items()}
         self._end_dt = {s: _at(E, p.end, probe) for s, p in self._policies.items()}
         self._cancel_dt = {s: _at(E, p.cancel_unfilled_at, probe)
@@ -624,9 +626,15 @@ class Engine:
         return out
 
     def _buy_cancel_ok(self, no: str, t: str) -> None:
-        """매수 취소 확인 공통 처리 — _sent 정리 + 체결 0 이면 st1 cancelled."""
+        """매수 취소 확인 공통 처리 — _sent 정리 + 체결 0 이면 st1 cancelled.
+        원장 행이 있으면 ord1 합산 체결 기준, 행이 없으면 취소된 번호 하나 기준."""
         nno = normalize_order_no(no)
         self._forget_sent(nno)
+        for r in self._io.day_rows() or []:
+            if r.get("ticker") == t:
+                if buy_fill(r, self.bf)[0] == 0:
+                    self._io.update(t, st1="cancelled")
+                return
         if ((self.bf.get(nno) or {}).get("qty") or 0) == 0:
             self._io.update(t, st1="cancelled")
 
@@ -707,9 +715,14 @@ class Engine:
 
     def _budget_qty(self, c: dict, want: int) -> int:
         """하루 총액 상한 안에서 살 수량. day_budget None 이면 want 그대로.
-        쓴 금액 = IOC 행 체결금액 + 비 IOC 행 q1×e1 + 미확인 IOC 송신금액."""
+        쓴 금액 = IOC 행 체결금액 + 비 IOC 행 q1×e1 + 미확인 IOC 송신금액.
+        재시작 때 원장에 있던 IOC 행이 하나라도 확정 전이면 0 (확정 조회 전 새 지출 금지)."""
         if self._day_budget is None:
             return want
+        if self._ioc_startup:
+            self._ioc_startup = {t for t in self._ioc_startup if not self._ioc_settled(t)}
+            if self._ioc_startup:
+                return 0
         spent = 0
         for r in self._io.day_rows() or []:
             if r.get("src") not in self._srcs:
@@ -771,9 +784,10 @@ class Engine:
                     k += 1
                     self._src_n[src] += 1
                     _no = normalize_order_no(res["order_no"])
-                    self._sent[_no] = now
+                    _sent_at = self._clock.now()
+                    self._sent[_no] = _sent_at
                     self._sent_info[_no] = (t, src, res["order_no"])
-                    self._ioc_last[t] = now
+                    self._ioc_last[t] = _sent_at
                     self._ioc_inflight[t] = q * c["limit"]
                     if pol.make_row is not None:
                         row = pol.make_row(c, res["order_no"], res["status"])
@@ -804,12 +818,18 @@ class Engine:
                 q = self._budget_qty(c, want)
                 if q <= 0:
                     continue
+                if now + (self._clock.now() - t0) >= self._buy_end_dt[src]:
+                    self.watching.discard(t)
+                    continue
                 res = self._io.buy(t, q, c["limit"], ioc=True)
                 if res.get("status") in ("submitted", "dry_run") and res.get("order_no"):
+                    if fq0 == 0:
+                        k += 1  # 체결 0 재송신도 이번 바퀴 자리 차지 (부분 체결은 이미 자리 있음)
                     _no = normalize_order_no(res["order_no"])
-                    self._sent[_no] = now
+                    _sent_at = self._clock.now()
+                    self._sent[_no] = _sent_at
                     self._sent_info[_no] = (t, src, res["order_no"])
-                    self._ioc_last[t] = now
+                    self._ioc_last[t] = _sent_at
                     self._ioc_inflight[t] = q * c["limit"]
                     self._io.update(t, ord1=",".join(ords(row, "ord1") + [res["order_no"]]))
                 else:
@@ -844,10 +864,11 @@ class Engine:
                 _no = normalize_order_no(res["order_no"])
                 self._sent[_no] = now
                 self._sent_info[_no] = (t, src, res["order_no"])
+                _c = c if q == c["qty"] else {**c, "qty": q}  # 예산에 줄었으면 줄인 수량을 원장에 (원본 c 그대로)
                 if pol.make_row is not None:
-                    row = pol.make_row(c, res["order_no"], res["status"])
+                    row = pol.make_row(_c, res["order_no"], res["status"])
                 else:
-                    row = self._default_row(c, res["order_no"], res["status"])
+                    row = self._default_row(_c, res["order_no"], res["status"])
                 self._io.record([row])
             else:
                 self._err(f"{t} 매수 실패: {res.get('status')} {res.get('message')}")
