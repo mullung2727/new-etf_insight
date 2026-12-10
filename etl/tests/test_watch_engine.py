@@ -1552,5 +1552,51 @@ class BudgetRowQtyTest(unittest.TestCase):
         self.assertEqual(eng.cands["111111"]["qty"], 10)  # 원본 그대로
 
 
+class IocFailTest(unittest.TestCase):
+    def test_first_send_rejected_ends_today(self):
+        io = IocFakeIO()
+        io.buy_res = {"111111": {"order_no": "", "status": "rejected",
+                                 "message": "거부"}}
+        policies = {"A": _pol(ioc=True)}
+        eng = we.Engine(E, URL, [_cand("111111", "A")],
+                        policies, io, FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        t0 = _at(13, 5)
+        eng.step(t0)
+        eng.step(t0 + timedelta(seconds=0.5))
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 5000, True)])
+        self.assertEqual([c for c in io.calls if c[0] == "record"], [])
+        self.assertNotIn("111111", eng.watching)
+
+    def test_repeat_rejected_blocks_next_cached_wheel(self):
+        clk = FakeClock(_at(13, 5))
+        io = IocFakeIO()
+        io.buy_res = {"111111": {"order_no": "A", "status": "submitted",
+                                 "message": ""}}
+        policies = {"A": _pol(ioc=True)}
+        eng = we.Engine(E, URL, [_cand("111111", "A", limit=5000, qty=10)],
+                        policies, io, clk,
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        t0 = _at(13, 5)
+        eng.step(t0)  # 첫 송신 성공
+        io.bf = {"A": {"qty": 6, "price": 4900}}
+        io.buy_res = {"111111": {"order_no": "", "status": "rejected",
+                                 "message": "거부"}}
+        t1 = t0 + timedelta(seconds=31)
+        clk.set(t1)
+        eng.step(t1)  # 확정 조회 — 반복 송신 거부
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 5000, True),
+                          ("buy", "111111", 4, 5000, True)])
+        self.assertEqual(eng._ioc_last["111111"], t1)
+        clk.set(t1 + timedelta(seconds=0.5))
+        eng.step(t1 + timedelta(seconds=0.5))  # 새 조회 없음 — buy 안 부름
+        self.assertEqual(len([c for c in io.calls if c[0] == "buy"]), 2)
+        self.assertIn("111111", eng.watching)  # 감시는 유지
+
+
 if __name__ == "__main__":
     unittest.main()
