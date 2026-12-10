@@ -796,6 +796,7 @@ class Engine:
                     self._io.record([row])
                 else:
                     self._err(f"{t} 매수 실패: {res.get('status')} {res.get('message')}")
+                    self.watching.discard(t)
                 continue
             if pol.ioc:
                 # IOC 반복 송신: 확정 조회됐고 1초 지났고 남은 수량 있으면 재송신
@@ -834,6 +835,7 @@ class Engine:
                     self._io.update(t, ord1=",".join(ords(row, "ord1") + [res["order_no"]]))
                 else:
                     self._err(f"{t} 매수 실패: {res.get('status')} {res.get('message')}")
+                    self._ioc_last[t] = self._clock.now()
                 continue
             if used + k >= self._max_slots:
                 continue
