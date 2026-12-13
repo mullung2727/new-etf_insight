@@ -30,6 +30,8 @@ import notify as notify_mod
 from new_etf_insight.data_paths import db_dir
 
 ETFS = {"426030": "2", "385720": "11", "495060": "15", "456600": "6"}
+ETF_NAMES = {"426030": "TIME 미국나스닥100액티브", "385720": "TIME 코스피액티브",
+             "495060": "TIME 코리아밸류업액티브", "456600": "TIME 글로벌AI인공지능액티브"}
 UA = {"User-Agent": "Mozilla/5.0"}
 CTX = ssl.create_default_context()
 CTX.check_hostname = False
@@ -150,7 +152,7 @@ def latest_snapshot(idx: str) -> tuple[str, list[tuple]]:
 def format_alert(date: str, by_etf: dict) -> str:
     lines = [f"[ETF보유] {date} 이벤트"]
     for etf, evs in sorted(by_etf.items()):
-        lines.append(f"-- {etf} ({len(evs)})")
+        lines.append(f"-- {ETF_NAMES[etf]} ({etf}) · {len(evs)}건" if etf in ETF_NAMES else f"-- {etf} · {len(evs)}건")
         for c, n, k, w0, w1, _a in sorted(evs, key=lambda e: -max(e[3], e[4]))[:25]:
             label = {"ENTRY": "신규", "EXIT": "편출", "UP5": "5%↑", "DN3": "3%↓"}.get(k, k)
             lines.append(f"  [{label}] {n[:24]} ({c}) {w0:.2f}->{w1:.2f}")
