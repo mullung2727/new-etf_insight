@@ -634,7 +634,7 @@
     {
       "id": "60e815cc-f174-4760-a931-27bf0cb4f002",
       "name": "rebound-rev-watch",
-      "description": "Mon-Fri 08:40 start; rebound private-strategy intraday watch worker on the existing account broker :8001 (candidates, realtime 0B watch in the morning session, exits by mid-morning)",
+      "description": "Mon-Fri 08:40 start; rebound private-strategy intraday watch worker on the existing account broker :8001 (candidates, realtime 0B watch in the morning session, on some days keeps watching until mid-afternoon)",
       "enabled": true,
       "schedule": {
         "kind": "cron",
@@ -642,7 +642,7 @@
         "tz": "Asia/Seoul"
       },
       "instructionFile": "ops/batches/rebound-rev-watch.md",
-      "timeoutSeconds": 7200,
+      "timeoutSeconds": 27000,
       "runNote": "Windows Task Scheduler is authoritative. Live orders from the start (user decision 2026-12-03).",
       "windowsTask": {
         "enabled": true,
