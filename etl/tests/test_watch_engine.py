@@ -3,6 +3,7 @@
 실행 (etl/ 에서):
     cd etl && PYTHONPATH=".." uv run python -m unittest tests.test_watch_engine
 """
+import os
 import unittest
 from datetime import datetime, timedelta
 from unittest.mock import patch
@@ -1276,17 +1277,18 @@ class IocRepeatTest(unittest.TestCase):
         self.assertEqual(by_t["111111"]["st1"], "cancelled")
 
     def test_day_budget_caps_first_ioc_qty(self):
-        io = IocFakeIO(rows=[_row("999999", src="H", q1=400, e1=10000,
-                                  ord1="H1", st1="submitted")])
-        policies = {"H": _pol(), "A": _pol(ioc=True)}
-        eng = we.Engine(E, URL, [_cand("111111", "A", limit=10000, qty=600)],
-                        policies, io, FakeClock(_at(13, 5)),
-                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
-                        day_budget=9_000_000)
-        eng.state.update_px("111111", 10000)
-        eng.step(_at(13, 5))
-        self.assertEqual([c for c in io.calls if c[0] == "buy"],
-                         [("buy", "111111", 500, 10000, True)])
+        with patch.dict(os.environ, {"MAX_ORDER_AMOUNT": "100000000"}):
+            io = IocFakeIO(rows=[_row("999999", src="H", q1=400, e1=10000,
+                                      ord1="H1", st1="submitted")])
+            policies = {"H": _pol(), "A": _pol(ioc=True)}
+            eng = we.Engine(E, URL, [_cand("111111", "A", limit=10000, qty=600)],
+                            policies, io, FakeClock(_at(13, 5)),
+                            max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                            day_budget=9_000_000)
+            eng.state.update_px("111111", 10000)
+            eng.step(_at(13, 5))
+            self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                             [("buy", "111111", 500, 10000, True)])
 
     def test_repeats_ignore_max_orders(self):
         io = IocFakeIO()
@@ -1596,6 +1598,152 @@ class IocFailTest(unittest.TestCase):
         eng.step(t1 + timedelta(seconds=0.5))  # 새 조회 없음 — buy 안 부름
         self.assertEqual(len([c for c in io.calls if c[0] == "buy"]), 2)
         self.assertIn("111111", eng.watching)  # 감시는 유지
+
+
+_CAP_ENV = {"MAX_ORDER_AMOUNT": "5000000"}
+_CAP_QTY = 21083
+_CAP_LIMIT = 255  # 21083 × 255 = 5,376,165 (2026-12-16 거부 실측값)
+_CAP_FIRST = 5_000_000 // _CAP_LIMIT  # 19607
+
+
+class OrderCapIocTest(unittest.TestCase):
+    def test_first_send_capped_to_cap_qty(self):
+        self.assertEqual(_CAP_QTY * _CAP_LIMIT, 5_376_165)
+        notified = []
+        io = IocFakeIO()
+        policies = {"A": _pol(ioc=True)}
+        with patch.dict(os.environ, _CAP_ENV):
+            eng = we.Engine(E, URL, [_cand("111111", "A", limit=_CAP_LIMIT,
+                                           qty=_CAP_QTY)],
+                            policies, io, FakeClock(_at(13, 5)),
+                            max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                            notify=notified.append)
+            eng.state.update_px("111111", _CAP_LIMIT)
+            eng.step(_at(13, 5))
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 5_000_000 // _CAP_LIMIT,
+                           _CAP_LIMIT, True)])
+        self.assertEqual(len(notified), 1)
+        self.assertIn("주문 상한으로 줄임", notified[0])
+        self.assertIn("21,083주 5,376,165원 → 19,607주 4,999,785원",
+                      notified[0])
+
+    def test_repeat_send_capped_without_second_warn(self):
+        notified = []
+        io = IocFakeIO()
+        policies = {"A": _pol(ioc=True)}
+        with patch.dict(os.environ, _CAP_ENV):
+            eng = we.Engine(E, URL, [_cand("111111", "A", limit=_CAP_LIMIT,
+                                           qty=_CAP_QTY)],
+                            policies, io, FakeClock(_at(13, 5)),
+                            max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                            notify=notified.append)
+            eng.state.update_px("111111", _CAP_LIMIT)
+            t0 = _at(13, 5)
+            eng.step(t0)  # 첫 송신 19607주
+            io.bf = {"B_111111": {"qty": 1000, "price": 250}}
+            eng.step(t0 + timedelta(seconds=31))  # 남은 20083주 → 19607주 재송신
+        buys = [c for c in io.calls if c[0] == "buy"]
+        self.assertEqual(buys, [("buy", "111111", _CAP_FIRST, _CAP_LIMIT, True),
+                                ("buy", "111111", _CAP_FIRST, _CAP_LIMIT, True)])
+        self.assertEqual(len(notified), 1)  # 종목별 1회
+
+
+class OrderCapLimitTest(unittest.TestCase):
+    def test_limit_buy_capped_and_row_uses_capped_qty(self):
+        notified = []
+        io = FakeIO()
+        policies = {"A": _pol()}
+        with patch.dict(os.environ, _CAP_ENV):
+            eng = we.Engine(E, URL, [_cand("111111", "A", limit=_CAP_LIMIT,
+                                           qty=_CAP_QTY)],
+                            policies, io, FakeClock(_at(13, 5)),
+                            max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                            notify=notified.append)
+            eng.state.update_px("111111", _CAP_LIMIT)
+            eng.step(_at(13, 5))
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", _CAP_FIRST, _CAP_LIMIT)])
+        self.assertEqual(io.day_rows()[0]["q1"], _CAP_FIRST)
+        self.assertEqual(eng.cands["111111"]["qty"], _CAP_QTY)  # 원본 그대로
+
+
+class OrderCapStartWarnTest(unittest.TestCase):
+    def test_run_warns_once_when_over_cap(self):
+        notified = []
+        io = FakeIO()
+        policies = {"A": _pol(end="13:30:00")}
+        with patch.dict(os.environ, _CAP_ENV):
+            eng = we.Engine(E, URL, [_cand("111111", "A", limit=_CAP_LIMIT,
+                                           qty=_CAP_QTY),
+                                     _cand("222222", "A")],
+                            policies, io, FakeClock(_at(14, 0)),
+                            max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                            notify=notified.append)
+            with patch.object(we, "sse_loop", lambda *a, **k: None):
+                eng.run()
+        warns = [m for m in notified
+                 if "종목당 금액 > 주문 1건 상한" in m]
+        self.assertEqual(len(warns), 1)
+        self.assertIn("111111", warns[0])
+        self.assertIn("5,376,165", warns[0])
+        self.assertEqual(len(notified), 2)  # 시작 경고 + 종료 요약
+
+    def test_run_silent_when_all_under_cap(self):
+        notified = []
+        io = FakeIO()
+        policies = {"A": _pol(end="13:30:00")}
+        with patch.dict(os.environ, _CAP_ENV):
+            eng = we.Engine(E, URL, [_cand("111111", "A"), _cand("222222", "A")],
+                            policies, io, FakeClock(_at(14, 0)),
+                            max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                            notify=notified.append)
+            with patch.object(we, "sse_loop", lambda *a, **k: None):
+                eng.run()
+        self.assertEqual([m for m in notified
+                          if "종목당 금액 > 주문 1건 상한" in m], [])
+        self.assertEqual(len(notified), 1)  # 종료 요약만
+
+
+class BuyRejectedAlertTest(unittest.TestCase):
+    def test_rejected_notifies_fail_once_per_message(self):
+        notified = []
+        io = FakeIO()
+        msg = "주문금액 상한 초과: 5,376,165 > MAX_ORDER_AMOUNT=5,000,000"
+        io.buy_res = {"111111": {"order_no": "", "status": "rejected",
+                                 "message": msg}}
+        policies = {"A": _pol()}
+        with patch.dict(os.environ, _CAP_ENV):
+            eng = we.Engine(E, URL, [_cand("111111")], policies, io,
+                            FakeClock(_at(13, 5)),
+                            max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                            notify=notified.append)
+            eng.state.update_px("111111", 5000)
+            eng.step(_at(13, 5))  # 1차 거부
+            eng.watching.add("111111")  # 같은 날 재시도 상황 재현
+            eng.step(_at(13, 5, 1))  # 2차 같은 거부 — 알림 추가 없음
+        self.assertEqual(len(notified), 1)
+        self.assertTrue(notified[0].split("\n")[0].startswith(we.HEADLINE_FAIL))
+        self.assertIn("매수 거부", notified[0])
+        self.assertIn("111111", notified[0])
+        self.assertEqual(len(eng.stats["errors"]), 2)  # errors 에는 둘 다 기록
+
+
+class OrderCapPassthroughTest(unittest.TestCase):
+    def test_under_cap_buys_full_qty_without_notify(self):
+        notified = []
+        io = FakeIO()
+        policies = {"A": _pol()}
+        with patch.dict(os.environ, _CAP_ENV):
+            eng = we.Engine(E, URL, [_cand("111111")], policies, io,
+                            FakeClock(_at(13, 5)),
+                            max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                            notify=notified.append)
+            eng.state.update_px("111111", 5000)
+            eng.step(_at(13, 5))
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 5000)])
+        self.assertEqual(notified, [])
 
 
 if __name__ == "__main__":

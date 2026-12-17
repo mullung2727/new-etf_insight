@@ -35,6 +35,10 @@ except ImportError:  # scripts/ 직접 실행
     import chase_engine
     import market_session
 try:
+    from scripts.funding_engine import max_order_amount
+except ImportError:  # scripts/ 직접 실행
+    from funding_engine import max_order_amount
+try:
     from scripts.notify import HEADLINE_FAIL, HEADLINE_OK, HEADLINE_WARN, headline
 except ImportError:  # scripts/ 직접 실행
     from notify import HEADLINE_FAIL, HEADLINE_OK, HEADLINE_WARN, headline
@@ -298,6 +302,8 @@ class Engine:
         self._cancel_dt = {s: _at(E, p.cancel_unfilled_at, probe)
                            for s, p in self._policies.items() if p.cancel_unfilled_at}
         self._cancelled: set[str] = set()
+        self._cap_warned: set[str] = set()  # 주문 상한 축소 알림 보낸 종목 (종목별 1회)
+        self._buy_fail_notified: set[tuple[str, str | None]] = set()  # (ticker, message) 매수 거부 알림 보낸 건 (1회)
         self._tp_srcs = {s for s, p in self._policies.items() if p.tp_mult is not None}
         self._close_dt = {s: _at(E, self._policies[s].close_at, probe)
                           for s in self._tp_srcs if self._policies[s].close_at}
@@ -348,6 +354,7 @@ class Engine:
                 self._io.subscribe(sorted(self.cands))
                 print(f"{self._tag} {self.E} 감시 시작 {len(self.cands)}종목"
                       + (f" (slot {self.slot:,})" if self.slot is not None else ""), flush=True)
+                self._warn_start_order_cap()
             else:
                 print(f"{self._tag} {self.E} 감시 종목 없음 — 구독 생략", flush=True)
             th = threading.Thread(target=sse_loop, daemon=True,
@@ -405,6 +412,21 @@ class Engine:
                 print(f"{self._tag} 0B 해제 실패: {exc!r}", flush=True)
         self._summarize()
         return self.stats
+
+    def _warn_start_order_cap(self) -> None:
+        """감시 시작 1회 검사 — 종목당 금액이 주문 1건 상한 넘는 종목 있으면 ⚠ 1회."""
+        cap = max_order_amount()
+        over = [(t, c["qty"] * c["limit"]) for t, c in self.cands.items()
+                if c["qty"] * c["limit"] > cap]
+        if not over:
+            return
+        over.sort(key=lambda kv: -kv[1])
+        codes = ", ".join(t for t, _ in over[:5])
+        body = (f"최대 종목당 금액 {over[0][1]:,}원 > 주문 1건 상한 {cap:,}원 — 상한까지만 삼\n"
+                f"해당 {len(over)}종목: {codes}")
+        self._notify(headline(HEADLINE_WARN, "데이트레이딩", self._stage,
+                              "종목당 금액 > 주문 1건 상한 — 상한까지만 삼",
+                              body=body))
 
     def step(self, now: datetime) -> None:
         """한 바퀴: 체결 조회 → 자리 → 매수 → 미체결 취소 → 익절 추적 → 정리 → 매도 추적 → 잔량 → 종료."""
@@ -579,6 +601,17 @@ class Engine:
         print(f"{self._tag} {msg}", flush=True)
         self.stats["errors"].append(msg)
 
+    def _buy_failed(self, t: str, res: dict) -> None:
+        """매수 실패 — 오류 기록 + 같은 종목·같은 message 면 첫 1회만 ❌ 즉시 알림."""
+        self._err(f"{t} 매수 실패: {res.get('status')} {res.get('message')}")
+        key = (t, res.get("message"))
+        if key in self._buy_fail_notified:
+            return
+        self._buy_fail_notified.add(key)
+        self._notify(headline(HEADLINE_FAIL, "데이트레이딩", self._stage,
+                              f"{t} 매수 거부",
+                              body=f"{res.get('status')} {res.get('message')}"))
+
     def _init_tp_sold(self) -> None:
         """재시작 뒤 익절 이중 주문 방지 — 첫 _refresh 성공 때 한 번, tp src 행마다
         tp_sold[t] 가 없으면 이미 묶인 수량(매도 체결 + 미체결 매도 oso)으로 초기화."""
@@ -736,6 +769,23 @@ class Engine:
         spent += sum(self._ioc_inflight.values())
         return min(want, int(max(0, self._day_budget - spent) // c["limit"]))
 
+    def _cap_order_qty(self, c: dict, q: int) -> int:
+        """주문 1건 상한 안에서 살 수량. 줄었으면 그 종목 첫 1회만 알림."""
+        limit = c["limit"]
+        cap = max_order_amount()
+        cap_q = cap // limit
+        if q <= cap_q:
+            return q
+        t = c["ticker"]
+        if t not in self._cap_warned:
+            self._cap_warned.add(t)
+            body = (f"{q:,}주 {q * limit:,}원 → {cap_q:,}주 {cap_q * limit:,}원 "
+                    f"(MAX_ORDER_AMOUNT {cap:,})")
+            print(f"{self._tag} {t} 주문 상한으로 줄임: {body}", flush=True)
+            self._notify(headline(HEADLINE_WARN, "데이트레이딩", self._stage,
+                                  f"{t} 주문 상한으로 줄임", body=body))
+        return min(q, cap_q)
+
     def _try_buys(self, now: datetime, used: int) -> None:
         """닿으면 매수. priority 순, used + 이번 바퀴 성공분 < max_slots 일 때만.
         매수 마감(min(end, cancel_unfilled_at, close_at)) 지난 src·닿은 종목은 감시에서 뺌
@@ -776,6 +826,7 @@ class Engine:
                 if now + (self._clock.now() - t0) >= self._buy_end_dt[src]:
                     continue
                 q = self._budget_qty(c, c["qty"])
+                q = self._cap_order_qty(c, q)
                 if q <= 0:
                     continue
                 res = self._io.buy(t, q, c["limit"], ioc=True)
@@ -795,7 +846,7 @@ class Engine:
                         row = self._default_row(c, res["order_no"], res["status"])
                     self._io.record([row])
                 else:
-                    self._err(f"{t} 매수 실패: {res.get('status')} {res.get('message')}")
+                    self._buy_failed(t, res)
                     self.watching.discard(t)
                 continue
             if pol.ioc:
@@ -817,6 +868,7 @@ class Engine:
                 if used + k >= self._max_slots and fq0 == 0:
                     continue  # 체결 0 은 자리 안 잡고 있음 — 자리 꽉 차면 건너뜀
                 q = self._budget_qty(c, want)
+                q = self._cap_order_qty(c, q)
                 if q <= 0:
                     continue
                 if now + (self._clock.now() - t0) >= self._buy_end_dt[src]:
@@ -834,7 +886,7 @@ class Engine:
                     self._ioc_inflight[t] = q * c["limit"]
                     self._io.update(t, ord1=",".join(ords(row, "ord1") + [res["order_no"]]))
                 else:
-                    self._err(f"{t} 매수 실패: {res.get('status')} {res.get('message')}")
+                    self._buy_failed(t, res)
                     self._ioc_last[t] = self._clock.now()
                 continue
             if used + k >= self._max_slots:
@@ -855,6 +907,7 @@ class Engine:
                 # pre_buy 사이 마감 지남 — 마감 지난 것과 같은 처리 (감시 끝·주문 없음)
                 continue
             q = self._budget_qty(c, c["qty"])
+            q = self._cap_order_qty(c, q)
             if q <= 0:
                 print(f"{self._tag} {t} 하루 총액 남은 금액 부족 — 안 삼", flush=True)
                 continue
@@ -873,7 +926,7 @@ class Engine:
                     row = self._default_row(_c, res["order_no"], res["status"])
                 self._io.record([row])
             else:
-                self._err(f"{t} 매수 실패: {res.get('status')} {res.get('message')}")
+                self._buy_failed(t, res)
 
     def _default_row(self, c: dict, order_no: str, st: str) -> dict:
         """make_row 없을 때 기본 원장 행."""
