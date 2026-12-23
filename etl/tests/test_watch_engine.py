@@ -1789,6 +1789,26 @@ class MinuteStateTest(unittest.TestCase):
         st.update_px("111111", 5270)
         self.assertEqual(st.closes_before(_at(13, 2)), {"111111": 5270})  # 틱이 덮음
 
+    def test_evicted_minute_returns_empty(self):
+        clock = FakeClock(_at(13, 0, 10))
+        st = we.MinuteState(clock)
+        st.update_px("111111", 5210)
+        clock.set(_at(13, 1, 10))
+        st.update_px("111111", 5220)
+        clock.set(_at(13, 2, 10))
+        st.update_px("111111", 5230)
+        clock.set(_at(13, 3, 10))
+        st.update_px("111111", 5240)  # 4번째 분 → 13:00 버림
+        self.assertEqual(st.closes_before(_at(13, 0, 30)), {})
+
+    def test_missing_minute_still_returns_later(self):
+        clock = FakeClock(_at(13, 0, 10))
+        st = we.MinuteState(clock)
+        st.update_px("111111", 5210)
+        clock.set(_at(13, 2, 10))
+        st.update_px("111111", 5230)  # 13:01 틱 없음
+        self.assertEqual(st.closes_before(_at(13, 1, 30)), {"111111": 5210})
+
 
 class GapBeforeTest(unittest.TestCase):
     """수신 공백 판정 — 직전 분 판정에 쓰이는 틱이 공백을 거쳤는지."""
@@ -1845,6 +1865,17 @@ class GapBeforeTest(unittest.TestCase):
         clock.set(_at(13, 1, 10))
         st.update_px("1", 5120)
         self.assertTrue(st.gap_before(_at(13, 1, 10)))
+
+    def test_many_gaps_keep_old_gap(self):
+        clock = FakeClock(_at(13, 4, 58))
+        st = we.MinuteState(clock)
+        st.update_px("1", 5120)
+        tm = _at(13, 5, 2)
+        while tm <= _at(13, 5, 42):
+            clock.set(tm)
+            st.update_px("1", 5120)
+            tm += timedelta(seconds=4)
+        self.assertTrue(st.gap_before(_at(13, 5, 42)))
 
 
 def _late_make(c, src, o, name):
@@ -2048,6 +2079,24 @@ class LateOpensTest(unittest.TestCase):
         late._run()
         self.assertEqual([c for c in io.calls if c[0] == "subscribe"], [])
         self.assertEqual(late.drain(), [])
+
+    def test_fetch_past_deadline_no_subscribe(self):
+        io = FakeIO()
+        clock = FakeClock(_at(13, 0, 30))
+
+        def fetch(ts):
+            clock.set(_at(13, 3, 1))
+            return _late_snap(ts)
+
+        late = we.LateOpens([({"ticker": "111111"}, "A")], _late_make, fetch,
+                            io, clock, _at(13, 3), interval=0)
+        with patch("builtins.print") as mprint:
+            late._run()
+        self.assertEqual([c for c in io.calls if c[0] == "subscribe"], [])
+        self.assertEqual(late.drain(), [])
+        printed = " ".join(str(c.args[0]) for c in mprint.call_args_list
+                           if c.args)
+        self.assertIn("제외(마감 지남) 111111", printed)
 
 
 class _FakeLate:

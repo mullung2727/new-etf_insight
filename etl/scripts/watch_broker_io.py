@@ -77,5 +77,5 @@ class BrokerIO:
             print(f"{self._tag} {ticker} 매도 실패: {exc}")
             return ""
 
-    def cancel(self, order_no: str, ticker: str) -> bool:
-        return cancel_via_broker(self.url, order_no, ticker, "SOR")
+    def cancel(self, order_no: str, ticker: str, exchange: str = "SOR") -> bool:
+        return cancel_via_broker(self.url, order_no, ticker, exchange)
