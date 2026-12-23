@@ -69,6 +69,7 @@ IOC_SETTLE_S = 2.0  # IOC 송신 후 이 시간 지난 조회만 결과 확정�
 REFRESH_FAIL_QUIT_S = 300.0
 SSE_CHANNELS = "0B,00"
 FEED_GAP_S = 3.0  # 전 종목 합친 틱이 이만큼 비면 수신 공백 (정상 ≤0.5초)
+# 3초 넘게 늦은 체결도 공백으로 본다
 
 
 @dataclass(frozen=True)
@@ -162,6 +163,10 @@ class WatchState:
             p, self._poke = self._poke, False
             return p
 
+    def note_trade_time(self, hms) -> None:
+        """체결시각 기록 — 기본 상태는 무시한다."""
+        return None
+
 
 class MinuteState(WatchState):
     """분별 종가 기억 상태 — 현재 분 직전까지의 마지막 가격을 기억한다. 락 재진입 불가라 부모 update_px 를 락 안에서 부르지 않는다."""
@@ -175,10 +180,18 @@ class MinuteState(WatchState):
         self._last_tick = None
         self._gaps: list[tuple[datetime, datetime]] = []
         self._evicted = None
+        self._lag_start = None
+        self._lag_max = 0.0
+        self._lag_last = None
 
     @staticmethod
     def _minkey(now: datetime) -> datetime:
         return now.replace(second=0, microsecond=0)
+
+    def _prune_gaps(self, now: datetime) -> None:
+        """5분 지난 구간 정리 — 락 안에서만 부른다."""
+        cut = now - timedelta(minutes=5)
+        self._gaps = [g for g in self._gaps if g[1] >= cut]
 
     def update_px(self, t: str, px: int) -> None:
         now = self._clock.now()
@@ -187,8 +200,7 @@ class MinuteState(WatchState):
             if (self._last_tick is not None
                     and (now - self._last_tick).total_seconds() > FEED_GAP_S):
                 self._gaps.append((self._last_tick, now))
-                cut = now - timedelta(minutes=5)
-                self._gaps = [g for g in self._gaps if g[1] >= cut]
+                self._prune_gaps(now)
             self._last_tick = now
             if mk not in self._before:
                 self._before[mk] = dict(self.last_px)
@@ -198,6 +210,55 @@ class MinuteState(WatchState):
                     if self._evicted is None or old > self._evicted:
                         self._evicted = old
             self.last_px[t] = px
+
+    def note_trade_time(self, hms) -> None:
+        """체결시각이 늦으면 그 구간을 수신 공백으로 넣는다."""
+        try:
+            now = self._clock.now()
+            s = str(hms)
+            if len(s) != 6 or not s.isdigit():
+                return
+            hh, mm, ss = int(s[0:2]), int(s[2:4]), int(s[4:6])
+            if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+                return
+            traded = now.replace(hour=hh, minute=mm, second=ss, microsecond=0)
+            lag = (now - traded).total_seconds()
+        except Exception:
+            return
+        msg = None
+        try:
+            with self._lock:
+                if lag > FEED_GAP_S:
+                    if self._gaps and self._gaps[-1][1] >= traded:
+                        st, _en = self._gaps[-1]
+                        self._gaps[-1] = (min(st, traded), now)
+                    else:
+                        self._gaps.append((traded, now))
+                    self._prune_gaps(now)
+                    if self._lag_start is None:
+                        self._lag_start = now
+                        self._lag_max = lag
+                        self._lag_last = now
+                        msg = f"[watch] 가격 지연 시작 {now:%H:%M:%S} ({int(lag)}초)"
+                    else:
+                        if lag > self._lag_max:
+                            self._lag_max = lag
+                        self._lag_last = now
+                else:
+                    if (self._lag_start is not None and self._lag_last is not None
+                            and (now - self._lag_last).total_seconds() >= 5.0):
+                        msg = (f"[watch] 가격 지연 끝 {now:%H:%M:%S} — "
+                               f"시작 {self._lag_start:%H:%M:%S}, 최대 {int(self._lag_max)}초")
+                        self._lag_start = None
+                        self._lag_max = 0.0
+                        self._lag_last = None
+        except Exception:
+            return
+        if msg is not None:
+            try:
+                print(msg, flush=True)
+            except Exception:
+                pass
 
     def seed(self, prices: dict[str, int]) -> None:
         """외부 조회로 받은 현재가 — last_px 에는 넣지 않는다 (닿음 오인 금지)."""
@@ -223,7 +284,8 @@ class MinuteState(WatchState):
         return out
 
     def gap_before(self, now: datetime) -> bool:
-        """now 분 시작 전 1분 안에 닿는 수신 공백이 있으면 True. 진행 중 공백·틱 없음도 True."""
+        """now 분 시작 전 1분 안에 닿는 수신 공백이 있으면 True. 진행 중 공백·틱 없음도 True.
+        3초 넘게 늦은 체결도 공백으로 본다."""
         mk = self._minkey(now)
         with self._lock:
             gaps = list(self._gaps)
@@ -355,7 +417,16 @@ def feed_line(state: WatchState, line: str) -> None:
         return
     p = msg.get("payload") or {}
     try:
-        state.update_px(str(p.get("item")), abs(int(p.get("10"))))
+        t = str(p.get("item"))
+        px = abs(int(p.get("10")))
+    except Exception:
+        return
+    try:
+        state.note_trade_time(p.get("20"))
+    except Exception:
+        pass
+    try:
+        state.update_px(t, px)
     except Exception:
         return
 
