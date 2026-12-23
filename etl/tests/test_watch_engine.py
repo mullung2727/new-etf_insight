@@ -3,6 +3,7 @@
 실행 (etl/ 에서):
     cd etl && PYTHONPATH=".." uv run python -m unittest tests.test_watch_engine
 """
+import json
 import os
 import unittest
 from datetime import datetime, timedelta
@@ -1876,6 +1877,99 @@ class GapBeforeTest(unittest.TestCase):
             st.update_px("1", 5120)
             tm += timedelta(seconds=4)
         self.assertTrue(st.gap_before(_at(13, 5, 42)))
+
+
+class FeedLagTest(unittest.TestCase):
+    """체결시각 지연 — 늦은 틱도 수신 공백으로 본다."""
+
+    def _feed(self, st, clock, now, hms20, t="1", px=5120):
+        clock.set(now)
+        p = {"item": t, "10": str(px)}
+        if hms20 is not None:
+            p["20"] = hms20
+        line = "data: " + json.dumps({"channel": "0B", "payload": p})
+        we.feed_line(st, line)
+
+    @staticmethod
+    def _hms(dt):
+        return dt.strftime("%H%M%S")
+
+    def test_on_time_ticks_no_gap(self):
+        clock = FakeClock(_at(13, 4, 50))
+        st = we.MinuteState(clock)
+        tm = _at(13, 4, 50)
+        for i in range(10):
+            lag = 3 if i % 2 == 0 else 2
+            self._feed(st, clock, tm, self._hms(tm - timedelta(seconds=lag)))
+            tm += timedelta(seconds=1)
+        self.assertFalse(st.gap_before(_at(13, 5)))
+        self.assertEqual(st._gaps, [])
+
+    def test_late_ticks_every_second_merged_to_one_gap(self):
+        clock = FakeClock(_at(13, 4, 40))
+        st = we.MinuteState(clock)
+        tm = _at(13, 4, 40)
+        with patch("builtins.print"):
+            for _ in range(20):
+                self._feed(st, clock, tm, self._hms(tm - timedelta(seconds=20)))
+                tm += timedelta(seconds=1)
+        self.assertTrue(st.gap_before(_at(13, 5)))
+        self.assertEqual(len(st._gaps), 1)
+
+    def test_late_only_this_minute(self):
+        clock = FakeClock(_at(13, 5, 30))
+        st = we.MinuteState(clock)
+        with patch("builtins.print"):
+            self._feed(st, clock, _at(13, 5, 30), "130510")
+        self.assertFalse(st.gap_before(_at(13, 5, 30)))
+
+    def test_gap_gone_two_minutes_after_delay(self):
+        clock = FakeClock(_at(13, 4, 40))
+        st = we.MinuteState(clock)
+        tm = _at(13, 4, 40)
+        with patch("builtins.print"):
+            for _ in range(20):
+                self._feed(st, clock, tm, self._hms(tm - timedelta(seconds=20)))
+                tm += timedelta(seconds=1)
+            while tm < _at(13, 7):
+                self._feed(st, clock, tm, self._hms(tm))
+                tm += timedelta(seconds=2)
+        self.assertFalse(st.gap_before(_at(13, 7)))
+
+    def test_bad_trade_time_keeps_price_no_gap(self):
+        for bad in (None, "996199", "abc"):
+            clock = FakeClock(_at(13, 4, 59))
+            st = we.MinuteState(clock)
+            self._feed(st, clock, _at(13, 4, 59), bad, t="1", px=5150)
+            self.assertEqual(st.snapshot_px(), {"1": 5150})
+            self.assertEqual(st._gaps, [])
+            self.assertFalse(st.gap_before(_at(13, 5)))
+
+    def test_delay_log_once_each_with_mixed_ticks(self):
+        clock = FakeClock(_at(13, 4, 40))
+        st = we.MinuteState(clock)
+        with patch("builtins.print") as mprint:
+            self._feed(st, clock, _at(13, 4, 40), "130420")
+            self._feed(st, clock, _at(13, 4, 41), "130441")
+            self._feed(st, clock, _at(13, 4, 42), "130422")
+            self._feed(st, clock, _at(13, 4, 43), "130443")
+            self._feed(st, clock, _at(13, 4, 48), "130448")
+        texts = [str(c.args[0]) for c in mprint.call_args_list if c.args]
+        starts = [t for t in texts if "가격 지연 시작" in t]
+        ends = [t for t in texts if "가격 지연 끝" in t]
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(len(ends), 1)
+
+    def test_base_state_feed_line_ok(self):
+        st = we.WatchState()
+        line = "data: " + json.dumps(
+            {"channel": "0B", "payload": {"item": "1", "10": "5120", "20": "130500"}})
+        we.feed_line(st, line)
+        self.assertEqual(st.snapshot_px(), {"1": 5120})
+        line2 = "data: " + json.dumps(
+            {"channel": "0B", "payload": {"item": "1", "10": "5130"}})
+        we.feed_line(st, line2)
+        self.assertEqual(st.snapshot_px(), {"1": 5130})
 
 
 def _late_make(c, src, o, name):
