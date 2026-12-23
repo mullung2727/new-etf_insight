@@ -174,6 +174,7 @@ class MinuteState(WatchState):
         self._seed_min = None
         self._last_tick = None
         self._gaps: list[tuple[datetime, datetime]] = []
+        self._evicted = None
 
     @staticmethod
     def _minkey(now: datetime) -> datetime:
@@ -186,12 +187,16 @@ class MinuteState(WatchState):
             if (self._last_tick is not None
                     and (now - self._last_tick).total_seconds() > FEED_GAP_S):
                 self._gaps.append((self._last_tick, now))
-                del self._gaps[:-10]
+                cut = now - timedelta(minutes=5)
+                self._gaps = [g for g in self._gaps if g[1] >= cut]
             self._last_tick = now
             if mk not in self._before:
                 self._before[mk] = dict(self.last_px)
                 while len(self._before) > 3:
-                    del self._before[min(self._before)]
+                    old = min(self._before)
+                    del self._before[old]
+                    if self._evicted is None or old > self._evicted:
+                        self._evicted = old
             self.last_px[t] = px
 
     def seed(self, prices: dict[str, int]) -> None:
@@ -208,6 +213,8 @@ class MinuteState(WatchState):
         """now 분 시작 전 마지막 가격. 틱은 새 분을 연 스냅샷, 시드는 다음 분부터 밑에 깐다."""
         mk = self._minkey(now)
         with self._lock:
+            if self._evicted is not None and mk <= self._evicted:
+                return {}
             later = [k for k in self._before if k >= mk]
             out = dict(self._before[min(later)]) if later else dict(self.last_px)
             seed, seed_min = self._seed, self._seed_min
@@ -256,7 +263,9 @@ class LateOpens:
     def stop(self) -> None:
         self._stop.set()
         if self._th is not None:
-            self._th.join(timeout=5)
+            self._th.join(timeout=REQUEST_TIMEOUT + 5)
+            if self._th.is_alive():
+                print(f"{self._tag} 늦은 시가 스레드 아직 실행 중", flush=True)
 
     def drain(self) -> list[dict]:
         out = []
@@ -270,6 +279,7 @@ class LateOpens:
         by_t = {c["ticker"]: (c, src) for c, src in self._items}
         made: dict[str, dict] = {}  # 시가 확보·등록 재시도 대기 — open·name 기억, 등록만 다시
         done: set[str] = set()
+        sub_failed: set[str] = set()  # 등록 한 번이라도 시도해 실패 — 제외 문구 구분용
         while (len(done) < len(by_t) and not self._stop.is_set()
                 and self._clock.now() < self._deadline):
             rest = [t for t in by_t if t not in done and t not in made]
@@ -298,10 +308,13 @@ class LateOpens:
             for t, d in list(made.items()):
                 if self._stop.is_set():
                     return
+                if self._clock.now() >= self._deadline:
+                    break
                 try:
                     self._io.subscribe([t])
                 except Exception as exc:
                     print(f"{self._tag} {t} 실시간 등록 실패: {exc!r}", flush=True)
+                    sub_failed.add(t)
                     continue  # 버리지 않고 다음 바퀴에 재시도
                 d["late"] = True
                 self._q.put(d)
@@ -316,7 +329,10 @@ class LateOpens:
             if t in done:
                 continue
             if t in made:
-                print(f"{self._tag} 제외(실시간 등록 실패) {t}", flush=True)
+                if t in sub_failed:
+                    print(f"{self._tag} 제외(실시간 등록 실패) {t}", flush=True)
+                else:
+                    print(f"{self._tag} 제외(마감 지남) {t}", flush=True)
             else:
                 print(f"{self._tag} 제외(시가 없음) {t}", flush=True)
 

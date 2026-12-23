@@ -146,6 +146,13 @@ class QueryTest(unittest.TestCase):
             self.assertTrue(io.cancel("O1", "111111"))
         mcancel.assert_called_once_with(URL, "O1", "111111", "SOR")
 
+    def test_cancel_krx_passthrough(self):
+        io = _bio()
+        with patch.object(wb, "cancel_via_broker",
+                          return_value=True) as mcancel:
+            self.assertTrue(io.cancel("O1", "111111", "KRX"))
+        mcancel.assert_called_once_with(URL, "O1", "111111", "KRX")
+
 
 if __name__ == "__main__":
     unittest.main()
