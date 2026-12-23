@@ -16,10 +16,15 @@ io 프로토콜 (호출자가 구현하는 객체):
   읽기: ticker·src·ord1·q1·fq1·fp1·st1·prev_close·sell_ord·sell_ord2·sell_status·sell_qty·sell_px·tp_price·reason
   쓰기: fq1·fp1·st1·sell_ord·sell_qty·sell_px·sell_status·tp_price·reason
   (행 생성은 정책 make_row 이 맡는다. None 이면 ticker·src·ord1 등 기본 키만 채운 행)
+
+Engine(E, url, cands, policies, io, clock, ...) 에 state=공유 상태(MinuteState 등)·
+late=늦은 후보 수집기(LateOpens) 주입 가능. LateOpens 는 fetch(tickers) ->
+{ticker: {"open", "name"}} 호출 가능 객체로 시가를 확보해 감시에 추가한다.
 """
 from __future__ import annotations
 
 import json
+import queue
 import threading
 import time
 import traceback
@@ -47,12 +52,13 @@ try:
 except ImportError:  # scripts/ 직접 실행
     from run_verify import normalize_order_no
 try:
-    from scripts.trading_batch_common import now_seoul
+    from scripts.trading_batch_common import REQUEST_TIMEOUT, now_seoul
 except ImportError:  # scripts/ 직접 실행
-    from trading_batch_common import now_seoul
+    from trading_batch_common import REQUEST_TIMEOUT, now_seoul
 
-__all__ = ["SrcPolicy", "Engine", "Clock", "WatchState", "CloseApi", "feed_line",
-           "sse_loop", "ords", "sold", "buy_fill", "slots_used", "slots_filled"]
+__all__ = ["SrcPolicy", "Engine", "Clock", "WatchState", "MinuteState", "LateOpens",
+           "CloseApi", "feed_line", "sse_loop", "minute_close_before",
+           "ords", "sold", "buy_fill", "slots_used", "slots_filled"]
 
 STEP_S = 0.5
 FILL_INTERVAL_S = 30.0
@@ -62,6 +68,7 @@ SENT_TTL_S = 60.0
 IOC_SETTLE_S = 2.0  # IOC 송신 후 이 시간 지난 조회만 결과 확정으로 봄
 REFRESH_FAIL_QUIT_S = 300.0
 SSE_CHANNELS = "0B,00"
+FEED_GAP_S = 3.0  # 전 종목 합친 틱이 이만큼 비면 수신 공백 (정상 ≤0.5초)
 
 
 @dataclass(frozen=True)
@@ -156,6 +163,164 @@ class WatchState:
             return p
 
 
+class MinuteState(WatchState):
+    """분별 종가 기억 상태 — 현재 분 직전까지의 마지막 가격을 기억한다. 락 재진입 불가라 부모 update_px 를 락 안에서 부르지 않는다."""
+
+    def __init__(self, clock):
+        super().__init__()
+        self._clock = clock
+        self._before: dict = {}  # 분키 → 그 분 첫 틱 오기 직전 last_px (최근 3분만)
+        self._seed: dict[str, int] = {}
+        self._seed_min = None
+        self._last_tick = None
+        self._gaps: list[tuple[datetime, datetime]] = []
+
+    @staticmethod
+    def _minkey(now: datetime) -> datetime:
+        return now.replace(second=0, microsecond=0)
+
+    def update_px(self, t: str, px: int) -> None:
+        now = self._clock.now()
+        mk = self._minkey(now)
+        with self._lock:
+            if (self._last_tick is not None
+                    and (now - self._last_tick).total_seconds() > FEED_GAP_S):
+                self._gaps.append((self._last_tick, now))
+                del self._gaps[:-10]
+            self._last_tick = now
+            if mk not in self._before:
+                self._before[mk] = dict(self.last_px)
+                while len(self._before) > 3:
+                    del self._before[min(self._before)]
+            self.last_px[t] = px
+
+    def seed(self, prices: dict[str, int]) -> None:
+        """외부 조회로 받은 현재가 — last_px 에는 넣지 않는다 (닿음 오인 금지)."""
+        now = self._clock.now()
+        mk = self._minkey(now)
+        with self._lock:
+            self._seed = dict(prices)
+            self._seed_min = mk
+            if self._last_tick is None:
+                self._last_tick = now
+
+    def closes_before(self, now: datetime) -> dict[str, int]:
+        """now 분 시작 전 마지막 가격. 틱은 새 분을 연 스냅샷, 시드는 다음 분부터 밑에 깐다."""
+        mk = self._minkey(now)
+        with self._lock:
+            later = [k for k in self._before if k >= mk]
+            out = dict(self._before[min(later)]) if later else dict(self.last_px)
+            seed, seed_min = self._seed, self._seed_min
+        if seed and seed_min is not None and mk > seed_min:
+            out = {**seed, **out}
+        return out
+
+    def gap_before(self, now: datetime) -> bool:
+        """now 분 시작 전 1분 안에 닿는 수신 공백이 있으면 True. 진행 중 공백·틱 없음도 True."""
+        mk = self._minkey(now)
+        with self._lock:
+            gaps = list(self._gaps)
+            last = self._last_tick
+        if last is None:
+            return True
+        if (now - last).total_seconds() > FEED_GAP_S:
+            gaps.append((last, now))
+        lo = mk - timedelta(seconds=60)
+        return any(a < mk and b > lo for a, b in gaps)
+
+
+class LateOpens:
+    """늦은 시가(개장 VI 등) 종목 — deadline 까지 백그라운드로 시가 확보해 감시에 추가. 감시 시작을 막지 않는다.
+
+    items: [(cand 원본 dict(ticker 포함), src)]
+    make(c, src, open, name) -> dict | None — 감시 후보 dict 생성. None 이면 버림
+    fetch(tickers) -> {ticker: {"open", "name"}} — 시가 조회
+    """
+
+    def __init__(self, items, make, fetch, io, clock, deadline, *,
+                 tag="[watch]", interval=2.0):
+        self._items = list(items)
+        self._make, self._fetch, self._io = make, fetch, io
+        self._clock, self._deadline = clock, deadline
+        self._tag, self._interval = tag, interval
+        self._q: queue.Queue = queue.Queue()
+        self._stop = threading.Event()
+        self._th: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._th is not None:
+            return
+        self._th = threading.Thread(target=self._run, daemon=True)
+        self._th.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._th is not None:
+            self._th.join(timeout=5)
+
+    def drain(self) -> list[dict]:
+        out = []
+        while True:
+            try:
+                out.append(self._q.get_nowait())
+            except queue.Empty:
+                return out
+
+    def _run(self) -> None:
+        by_t = {c["ticker"]: (c, src) for c, src in self._items}
+        made: dict[str, dict] = {}  # 시가 확보·등록 재시도 대기 — open·name 기억, 등록만 다시
+        done: set[str] = set()
+        while (len(done) < len(by_t) and not self._stop.is_set()
+                and self._clock.now() < self._deadline):
+            rest = [t for t in by_t if t not in done and t not in made]
+            got: dict = {}
+            if rest:
+                try:
+                    got = self._fetch(rest) or {}
+                except Exception as exc:
+                    print(f"{self._tag} 시가 조회 실패: {exc!r}", flush=True)
+            for t in rest:
+                info = got.get(t) or {}
+                o = info.get("open")
+                if not o:  # 0/None → 다음 바퀴
+                    continue
+                c, src = by_t[t]
+                try:
+                    d = self._make(c, src, o, info.get("name"))
+                except Exception as exc:
+                    print(f"{self._tag} {t} 후보 생성 실패: {exc!r}", flush=True)
+                    done.add(t)
+                    continue
+                if d is None:
+                    done.add(t)
+                    continue
+                made[t] = d
+            for t, d in list(made.items()):
+                if self._stop.is_set():
+                    return
+                try:
+                    self._io.subscribe([t])
+                except Exception as exc:
+                    print(f"{self._tag} {t} 실시간 등록 실패: {exc!r}", flush=True)
+                    continue  # 버리지 않고 다음 바퀴에 재시도
+                d["late"] = True
+                self._q.put(d)
+                print(f"{self._tag} {t} 늦은 시가 확보 — 감시 추가", flush=True)
+                del made[t]
+                done.add(t)
+            if len(done) < len(by_t):
+                self._stop.wait(self._interval)
+        if self._stop.is_set():
+            return
+        for t in by_t:
+            if t in done:
+                continue
+            if t in made:
+                print(f"{self._tag} 제외(실시간 등록 실패) {t}", flush=True)
+            else:
+                print(f"{self._tag} 제외(시가 없음) {t}", flush=True)
+
+
 def feed_line(state: WatchState, line: str) -> None:
     """SSE 한 줄 반영. 0B=현재가 저장, 00=체결 조회 신호. 모르는 줄은 무시."""
     s = (line or "").strip()
@@ -197,6 +362,40 @@ def sse_loop(url: str, state: WatchState, stop: threading.Event, clock,
                 print(f"{tag} SSE 끊김: {exc} — {SSE_RETRY_S:.0f}초 뒤 재접속", flush=True)
         if not stop.is_set():
             clock.sleep(SSE_RETRY_S)
+
+
+def minute_close_before(url: str, day: str, t: str, now: datetime, *,
+                        tag: str = "[watch]") -> int | None:
+    """수신 공백 때 틱 대신 쓰는 직전 분봉 종가. 실패·이상 응답 → None."""
+    try:
+        r = requests.get(f"{url}/quotes/{t}/minute",
+                         params={"tic_scope": 1, "base_dt": day},
+                         timeout=REQUEST_TIMEOUT)
+        r.raise_for_status()
+        data = r.json()
+    except Exception as exc:
+        print(f"{tag} {t} 분봉 조회 실패: {exc!r}", flush=True)
+        return None
+    bars = data.get("bars") if isinstance(data, dict) else None
+    if not isinstance(bars, list):
+        return None
+    hhmm = now.strftime("%H%M")
+    best = None
+    for b in bars:
+        if not isinstance(b, dict):
+            continue
+        tm = str(b.get("cntr_tm") or "")
+        if len(tm) < 12 or tm[:8] != day or not "0900" <= tm[8:12] < hhmm:
+            continue
+        try:
+            px = abs(int(b.get("cur_prc")))
+        except (TypeError, ValueError):
+            continue
+        if best is None or tm > best[0]:
+            best = (tm, px)
+    if best is None or best[1] == 0:
+        return None
+    return best[1]
 
 
 class CloseApi:
@@ -255,7 +454,9 @@ class Engine:
                  tp_price: Callable[[float, float, float], int] | None = None,
                  label: dict | None = None, tag: str = "[watch]", stage: str = "watch",
                  alert_stage: str | None = None, slot: int | None = None,
-                 ncand: int = 0, notify=None, day_budget: int | None = None):
+                 ncand: int = 0, notify=None, day_budget: int | None = None,
+                 state: WatchState | None = None,
+                 late: LateOpens | None = None):
         if tp_price is None and any(p.tp_mult is not None for p in policies.values()):
             raise ValueError("tp_mult 정책을 쓰려면 tp_price(fp, close_D, mult) 호출 가능 객체가 필요")
         self.E, self.url = E, url
@@ -325,7 +526,8 @@ class Engine:
         self._close_hh = min((int(hms[:2]) for hms, _ in self._close_groups), default=None)
         self._finish_dt = _at(E, finish_at, probe)
         self._finish_hhmm = finish_at[:5]
-        self.state = WatchState()
+        self.state = state if state is not None else WatchState()
+        self._late = late
         self.slots_full = False
         self.finished_leftover = False
         self.done = False
@@ -357,6 +559,8 @@ class Engine:
                 self._warn_start_order_cap()
             else:
                 print(f"{self._tag} {self.E} 감시 종목 없음 — 구독 생략", flush=True)
+            if self._late is not None:
+                self._late.start()
             th = threading.Thread(target=sse_loop, daemon=True,
                                   args=(self.url, self.state, stop, self._clock),
                                   kwargs={"tag": self._tag})
@@ -403,6 +607,8 @@ class Engine:
                                   "예외로 중단", body=body))
             return self.stats
         finally:
+            if self._late is not None:
+                self._late.stop()
             stop.set()
             if th is not None:
                 th.join(timeout=5)
@@ -432,6 +638,18 @@ class Engine:
         """한 바퀴: 체결 조회 → 자리 → 매수 → 미체결 취소 → 익절 추적 → 정리 → 매도 추적 → 잔량 → 종료."""
         if self.done:
             return
+        if self._late is not None:
+            for c in self._late.drain():
+                t = c["ticker"]
+                if t in self.cands:
+                    continue
+                src = c.get("src")
+                if src not in self._policies:
+                    print(f"{self._tag} {t} 늦은 후보 src 미상({src}) — 무시", flush=True)
+                    continue
+                self.cands[t] = c
+                if now < self._buy_end_dt[src] and src not in self._closed_srcs:
+                    self.watching.add(t)
         for t in list(self._ioc_inflight):  # 확정 전 inflight 2초 지남 → poke 로 확정 조회 앞당김
             last = self._ioc_last.get(t)
             if (last is not None and now >= last + timedelta(seconds=IOC_SETTLE_S)

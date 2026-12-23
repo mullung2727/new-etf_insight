@@ -1746,5 +1746,528 @@ class OrderCapPassthroughTest(unittest.TestCase):
         self.assertEqual(notified, [])
 
 
+# --- 아래: 공용 이동분(MinuteState·LateOpens·Engine late·minute_close_before) ---
+
+
+class MinuteStateTest(unittest.TestCase):
+    """분별 종가 기억 — 분 경계·늦은 now·seed."""
+
+    def test_rollover_freezes_prev_close(self):
+        clock = FakeClock(_at(13, 3))
+        st = we.MinuteState(clock)
+        st.update_px("111111", 5210)
+        clock.set(_at(13, 4, 10))
+        st.update_px("111111", 5230)
+        clock.set(_at(13, 4, 50))
+        st.update_px("111111", 5240)  # 직전 분 마지막
+        clock.set(_at(13, 5, 5))
+        st.update_px("111111", 5190)
+        clock.set(_at(13, 5, 40))
+        st.update_px("111111", 5170)  # 같은 분 안 하락
+        self.assertEqual(st.closes_before(_at(13, 5)), {"111111": 5240})
+        self.assertEqual(st.closes_before(_at(13, 5, 50)), {"111111": 5240})
+
+    def test_late_now_asks_older_minute(self):
+        clock = FakeClock(_at(13, 3))
+        st = we.MinuteState(clock)
+        st.update_px("111111", 5210)
+        clock.set(_at(13, 4, 10))
+        st.update_px("111111", 5230)
+        clock.set(_at(13, 5, 5))
+        st.update_px("111111", 5190)
+        # 다음 분 틱이 온 뒤 이전 분으로 물어도 그 분 시작 전 값
+        self.assertEqual(st.closes_before(_at(13, 4, 30)), {"111111": 5210})
+
+    def test_seed(self):
+        clock = FakeClock(_at(13, 0, 30))
+        st = we.MinuteState(clock)
+        st.seed({"111111": 5260})
+        self.assertEqual(st.snapshot_px(), {})  # last_px 에 없음
+        self.assertEqual(st.closes_before(_at(13, 0, 45)), {})  # 같은 분엔 안 쓰임
+        self.assertEqual(st.closes_before(_at(13, 1)), {"111111": 5260})  # 다음 분엔 쓰임
+        clock.set(_at(13, 1, 10))
+        st.update_px("111111", 5270)
+        self.assertEqual(st.closes_before(_at(13, 2)), {"111111": 5270})  # 틱이 덮음
+
+
+class GapBeforeTest(unittest.TestCase):
+    """수신 공백 판정 — 직전 분 판정에 쓰이는 틱이 공백을 거쳤는지."""
+
+    def _st(self, *times):
+        clock = FakeClock(times[0])
+        st = we.MinuteState(clock)
+        for tm in times:
+            clock.set(tm)
+            st.update_px("1", 5120)
+        return st
+
+    def test_no_gap(self):
+        st = self._st(_at(13, 4, 58), _at(13, 4, 59), _at(13, 5))
+        self.assertFalse(st.gap_before(_at(13, 5)))
+
+    def test_gap_inside_prev_minute(self):
+        st = self._st(_at(13, 4, 10), _at(13, 4, 14), _at(13, 4, 59))
+        self.assertTrue(st.gap_before(_at(13, 5)))
+
+    def test_gap_across_minute_boundary(self):
+        st = self._st(_at(13, 4, 58), _at(13, 5, 5), _at(13, 5, 9))
+        self.assertTrue(st.gap_before(_at(13, 5, 10)))
+
+    def test_gap_starting_this_minute(self):
+        st = self._st(_at(13, 4, 59), _at(13, 5, 1), _at(13, 5, 10))
+        self.assertFalse(st.gap_before(_at(13, 5, 10)))
+
+    def test_gap_ended_two_minutes_ago(self):
+        clock = FakeClock(_at(13, 2, 50))
+        st = we.MinuteState(clock)
+        st.update_px("1", 5120)
+        clock.set(_at(13, 3))
+        st.update_px("1", 5120)  # 10초 공백 기록
+        tm = _at(13, 3)
+        while tm < _at(13, 5):
+            tm += timedelta(seconds=2)
+            clock.set(tm)
+            st.update_px("1", 5120)
+        self.assertFalse(st.gap_before(_at(13, 5)))
+
+    def test_gap_in_progress(self):
+        st = self._st(_at(13, 4, 50))
+        self.assertTrue(st.gap_before(_at(13, 5)))
+
+    def test_no_tick_no_seed(self):
+        st = we.MinuteState(FakeClock(_at(13, 5)))
+        self.assertTrue(st.gap_before(_at(13, 5)))
+
+    def test_seed_to_first_tick_gap(self):
+        clock = FakeClock(_at(13, 0, 30))
+        st = we.MinuteState(clock)
+        st.seed({"1": 5110})
+        clock.set(_at(13, 1, 10))
+        st.update_px("1", 5120)
+        self.assertTrue(st.gap_before(_at(13, 1, 10)))
+
+
+def _late_make(c, src, o, name):
+    return {"ticker": c["ticker"], "src": src, "open": o, "name": name,
+            "limit": 5000, "qty": 10}
+
+
+def _late_snap(ts):
+    return {t: {"open": 5100.0, "name": "종목"} for t in ts}
+
+
+class LateOpensTest(unittest.TestCase):
+    def test_two_tickers_secured_together(self):
+        io = FakeIO()
+        items = [({"ticker": "111111"}, "A"), ({"ticker": "222222"}, "B")]
+        late = we.LateOpens(items, _late_make, _late_snap, io,
+                            FakeClock(_at(13, 0, 30)), _at(13, 3),
+                            interval=0)
+        late._run()
+        got = late.drain()
+        self.assertEqual([(d["ticker"], d["late"]) for d in got],
+                         [("111111", True), ("222222", True)])
+        subs = [c for c in io.calls if c[0] == "subscribe"]
+        self.assertEqual(subs, [("subscribe", ("111111",)),
+                                ("subscribe", ("222222",))])
+        self.assertEqual(late.drain(), [])  # 꺼내면 빔
+
+    def test_fetch_error_then_continues(self):
+        io = FakeIO()
+        n = [0]
+
+        def fetch(ts):
+            n[0] += 1
+            if n[0] == 1:
+                raise RuntimeError("boom")
+            return _late_snap(ts)
+
+        late = we.LateOpens([({"ticker": "111111"}, "A")], _late_make, fetch,
+                            io, FakeClock(_at(13, 0, 30)), _at(13, 3),
+                            interval=0)
+        with patch("builtins.print") as mprint:
+            late._run()
+        got = late.drain()
+        self.assertEqual([(d["ticker"], d["late"]) for d in got],
+                         [("111111", True)])
+        printed = " ".join(str(c.args[0]) for c in mprint.call_args_list
+                           if c.args)
+        self.assertIn("시가 조회 실패", printed)
+
+    def test_subscribe_retry_then_success(self):
+        io = FakeIO()
+        tries = []
+        orig = io.subscribe
+
+        def flaky(codes):
+            tries.append(tuple(codes))
+            if len(tries) == 1:
+                raise RuntimeError("boom")
+            return orig(codes)
+
+        io.subscribe = flaky
+        made = []
+
+        def make(c, src, o, name):
+            made.append(c["ticker"])
+            return _late_make(c, src, o, name)
+
+        late = we.LateOpens([({"ticker": "111111"}, "A")], make, _late_snap,
+                            io, FakeClock(_at(13, 0, 30)), _at(13, 3),
+                            interval=0)
+        late._run()
+        self.assertEqual(made, ["111111"])  # make 1회, 등록만 재시도
+        self.assertEqual(tries, [("111111",), ("111111",)])
+        self.assertEqual([d["ticker"] for d in late.drain()], ["111111"])
+
+    def test_subscribe_never_succeeds_excluded(self):
+        io = FakeIO()
+        made = []
+
+        def make(c, src, o, name):
+            made.append(c["ticker"])
+            return _late_make(c, src, o, name)
+
+        def fail(codes):
+            raise RuntimeError("boom")
+
+        io.subscribe = fail
+        now = we.Clock().now()
+        late = we.LateOpens([({"ticker": "111111"}, "A")], make, _late_snap,
+                            io, we.Clock(), now + timedelta(seconds=0.2),
+                            interval=0.01)
+        with patch("builtins.print") as mprint:
+            late._run()
+        self.assertEqual(late.drain(), [])
+        self.assertEqual(made, ["111111"])
+        printed = " ".join(str(c.args[0]) for c in mprint.call_args_list
+                           if c.args)
+        self.assertIn("제외(실시간 등록 실패) 111111", printed)
+
+    def test_deadline_excludes_without_open(self):
+        io = FakeIO()
+        clock = FakeClock(_at(13, 0, 30))
+
+        def fetch(ts):
+            clock.set(clock.now() + timedelta(seconds=60))
+            return {}
+
+        made = []
+        late = we.LateOpens([({"ticker": "111111"}, "A"),
+                             ({"ticker": "222222"}, "B")],
+                            lambda c, src, o, name: made.append(c["ticker"]),
+                            fetch, io, clock, _at(13, 3), interval=0)
+        with patch("builtins.print") as mprint:
+            late._run()
+        self.assertEqual(late.drain(), [])
+        self.assertEqual(made, [])
+        self.assertEqual([c for c in io.calls if c[0] == "subscribe"], [])
+        printed = " ".join(str(c.args[0]) for c in mprint.call_args_list
+                           if c.args)
+        self.assertIn("제외(시가 없음) 111111", printed)
+        self.assertIn("제외(시가 없음) 222222", printed)
+
+    def test_stop_suppresses_exclusion(self):
+        io = FakeIO()
+        late = we.LateOpens([({"ticker": "111111"}, "A")], _late_make,
+                            lambda ts: {},
+                            io, FakeClock(_at(13, 0, 30)), _at(13, 3),
+                            interval=0)
+        late.stop()  # 시작 안 했으면 무시
+        with patch("builtins.print") as mprint:
+            late._run()
+        self.assertEqual(late.drain(), [])
+        self.assertEqual(mprint.call_count, 0)
+
+    def test_started_thread_queues(self):
+        io = FakeIO()
+        late = we.LateOpens([({"ticker": "111111"}, "A")], _late_make,
+                            _late_snap, io,
+                            FakeClock(_at(13, 0, 30)), _at(13, 3),
+                            interval=0.01)
+        late.start()
+        late._th.join(timeout=5)  # 스레드 스스로 끝남
+        late.stop()
+        got = late.drain()
+        self.assertEqual([(d["ticker"], d["late"]) for d in got],
+                         [("111111", True)])
+
+    def test_stop_joins_running_thread(self):
+        import threading
+        io = FakeIO()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def fetch(ts):
+            entered.set()
+            release.wait(timeout=5)
+            return {}
+
+        late = we.LateOpens([({"ticker": "111111"}, "A")], _late_make, fetch,
+                            io, FakeClock(_at(13, 0, 30)), _at(14, 0),
+                            interval=0)
+        late.start()
+        self.assertTrue(entered.wait(timeout=5))
+        release.set()
+        late.stop()
+        self.assertFalse(late._th.is_alive())
+        self.assertEqual(late.drain(), [])
+
+    def test_make_none_and_error_dropped(self):
+        io = FakeIO()
+
+        def make(c, src, o, name):
+            if c["ticker"] == "111111":
+                return None
+            raise RuntimeError("boom")
+
+        late = we.LateOpens([({"ticker": "111111"}, "A"),
+                             ({"ticker": "222222"}, "B")],
+                            make, _late_snap, io,
+                            FakeClock(_at(13, 0, 30)), _at(13, 3),
+                            interval=0)
+        with patch("builtins.print") as mprint:
+            late._run()
+        self.assertEqual(late.drain(), [])
+        self.assertEqual([c for c in io.calls if c[0] == "subscribe"], [])
+        printed = " ".join(str(c.args[0]) for c in mprint.call_args_list
+                           if c.args)
+        self.assertIn("후보 생성 실패", printed)
+
+    def test_stop_during_make_skips_subscribe(self):
+        io = FakeIO()
+        late = None
+
+        def make(c, src, o, name):
+            late.stop()
+            return _late_make(c, src, o, name)
+
+        late = we.LateOpens([({"ticker": "111111"}, "A")], make, _late_snap,
+                            io, FakeClock(_at(13, 0, 30)), _at(13, 3),
+                            interval=0)
+        late._run()
+        self.assertEqual([c for c in io.calls if c[0] == "subscribe"], [])
+        self.assertEqual(late.drain(), [])
+
+
+class _FakeLate:
+    """LateOpens 대역 — drain/start/stop 만."""
+
+    def __init__(self, items=None):
+        self._items = list(items or [])
+        self.started = False
+        self.stopped = False
+
+    def start(self):
+        self.started = True
+
+    def stop(self):
+        self.stopped = True
+
+    def drain(self):
+        out, self._items = self._items, []
+        return out
+
+
+class EngineLateTest(unittest.TestCase):
+    def test_late_added_and_buys_on_touch(self):
+        io = FakeIO()
+        late = _FakeLate([_cand("222222", "A", limit=5000, qty=10)])
+        eng = we.Engine(E, URL, [_cand("111111")], {"A": _pol()}, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        late=late)
+        eng.state.update_px("222222", 5000)
+        eng.step(_at(13, 5))
+        self.assertIn("222222", eng.cands)
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "222222", 10, 5000)])
+
+    def test_past_buy_end_not_watched(self):
+        io = FakeIO()
+        late = _FakeLate([_cand("222222", "A")])
+        eng = we.Engine(E, URL, [_cand("111111")],
+                        {"A": _pol(end="13:30:00")}, io,
+                        FakeClock(_at(13, 35)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        late=late)
+        eng.step(_at(13, 35))
+        self.assertIn("222222", eng.cands)
+        self.assertNotIn("222222", eng.watching)
+
+    def test_closed_src_not_watched(self):
+        io = FakeIO()
+        late = _FakeLate([_cand("222222", "A")])
+        eng = we.Engine(E, URL, [_cand("111111")], {"A": _pol()}, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        late=late)
+        eng._closed_srcs.add("A")
+        eng.step(_at(13, 5))
+        self.assertIn("222222", eng.cands)
+        self.assertNotIn("222222", eng.watching)
+
+    def test_unknown_src_ignored(self):
+        io = FakeIO()
+        late = _FakeLate([_cand("222222", "ZZ")])
+        eng = we.Engine(E, URL, [_cand("111111")], {"A": _pol()}, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        late=late)
+        with patch("builtins.print") as mprint:
+            eng.step(_at(13, 5))
+        self.assertNotIn("222222", eng.cands)
+        printed = " ".join(str(c.args[0]) for c in mprint.call_args_list
+                           if c.args)
+        self.assertIn("무시", printed)
+
+    def test_state_injected(self):
+        io = FakeIO()
+        st = we.MinuteState(FakeClock(_at(13, 5)))
+        eng = we.Engine(E, URL, [_cand("111111")], {"A": _pol()}, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        state=st)
+        self.assertIs(eng.state, st)
+        eng2 = we.Engine(E, URL, [_cand("111111")], {"A": _pol()}, FakeIO(),
+                         FakeClock(_at(13, 5)),
+                         max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        self.assertIsInstance(eng2.state, we.WatchState)
+        self.assertNotIsInstance(eng2.state, we.MinuteState)
+
+    def test_run_stops_late_before_unsubscribe(self):
+        io = FakeIO()
+        order = []
+
+        class OrderLate(_FakeLate):
+            def stop(self):
+                order.append("late_stop")
+                super().stop()
+
+        late = OrderLate()
+        orig_unsub = io.unsubscribe_all
+
+        def unsub():
+            order.append("unsubscribe")
+            return orig_unsub()
+
+        io.unsubscribe_all = unsub
+        eng = we.Engine(E, URL, [_cand("111111")],
+                        {"A": _pol(end="13:30:00")}, io,
+                        FakeClock(_at(14, 0)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        late=late)
+        with patch.object(we, "sse_loop", lambda *a, **k: None):
+            eng.run()
+        self.assertTrue(late.started)
+        self.assertTrue(late.stopped)
+        self.assertEqual(order, ["late_stop", "unsubscribe"])
+
+    def test_subscribe_fail_late_not_started(self):
+        notified = []
+        io = FakeIO()
+
+        def boom(codes):
+            raise RuntimeError("boom")
+
+        io.subscribe = boom
+        late = _FakeLate()
+        eng = we.Engine(E, URL, [_cand("111111")], {"A": _pol()}, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        notify=notified.append, late=late)
+        with patch.object(we, "sse_loop", lambda *a, **k: None):
+            stats = eng.run()
+        self.assertFalse(late.started)
+        self.assertIsNotNone(stats["fatal"])
+        self.assertEqual(len(notified), 1)
+
+
+class _MinResp:
+    def __init__(self, payload, status=200):
+        self._payload = payload
+        self.status_code = status
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"http {self.status_code}")
+
+    def json(self):
+        return self._payload
+
+
+class MinuteCloseBeforeTest(unittest.TestCase):
+    def test_latest_bar_before_now(self):
+        payload = {"bars": [
+            {"cntr_tm": "20261207130500", "cur_prc": "5210"},
+            {"cntr_tm": "20261207130400", "cur_prc": "5230"},
+        ]}
+        with patch.object(we.requests, "get",
+                          return_value=_MinResp(payload)) as mget:
+            self.assertEqual(
+                we.minute_close_before(URL, E, "111111", _at(13, 6)), 5210)
+        mget.assert_called_once_with(
+            f"{URL}/quotes/111111/minute",
+            params={"tic_scope": 1, "base_dt": E},
+            timeout=we.REQUEST_TIMEOUT)
+
+    def test_excludes_this_minute_preopen_other_date(self):
+        payload = {"bars": [
+            {"cntr_tm": "20261207130600", "cur_prc": "100"},   # 이번 분 제외
+            {"cntr_tm": "20261207130400", "cur_prc": "5230"},
+            {"cntr_tm": "20261207085900", "cur_prc": "100"},   # 장전 제외
+            {"cntr_tm": "20261206130400", "cur_prc": "100"},   # 다른 날짜 제외
+        ]}
+        with patch.object(we.requests, "get",
+                          return_value=_MinResp(payload)):
+            self.assertEqual(
+                we.minute_close_before(URL, E, "111111", _at(13, 6)), 5230)
+
+    def test_oldest_first_still_latest(self):
+        payload = {"bars": [
+            {"cntr_tm": "20261207130300", "cur_prc": "5250"},
+            {"cntr_tm": "20261207130500", "cur_prc": "5210"},
+        ]}
+        with patch.object(we.requests, "get",
+                          return_value=_MinResp(payload)):
+            self.assertEqual(
+                we.minute_close_before(URL, E, "111111", _at(13, 6)), 5210)
+
+    def test_negative_price_abs(self):
+        payload = {"bars": [
+            {"cntr_tm": "20261207130500", "cur_prc": "-5210"},
+        ]}
+        with patch.object(we.requests, "get",
+                          return_value=_MinResp(payload)):
+            self.assertEqual(
+                we.minute_close_before(URL, E, "111111", _at(13, 6)), 5210)
+
+    def test_empty_and_bad_response_none(self):
+        for payload in ({"bars": []}, {}, [],
+                        {"bars": [{"cntr_tm": "20261207130500",
+                                   "cur_prc": "0"}]}):
+            with patch.object(we.requests, "get",
+                              return_value=_MinResp(payload)):
+                self.assertIsNone(
+                    we.minute_close_before(URL, E, "111111", _at(13, 6)))
+
+    def test_exception_none(self):
+        with patch.object(we.requests, "get",
+                          side_effect=RuntimeError("boom")), \
+                patch("builtins.print") as mprint:
+            self.assertIsNone(
+                we.minute_close_before(URL, E, "111111", _at(13, 6)))
+        printed = " ".join(str(c.args[0]) for c in mprint.call_args_list
+                           if c.args)
+        self.assertIn("분봉 조회 실패", printed)
+
+    def test_http_error_none(self):
+        with patch.object(we.requests, "get",
+                          return_value=_MinResp({}, 500)), \
+                patch("builtins.print"):
+            self.assertIsNone(
+                we.minute_close_before(URL, E, "111111", _at(13, 6)))
+
+
 if __name__ == "__main__":
     unittest.main()
