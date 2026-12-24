@@ -726,8 +726,7 @@ class Engine:
         self._ioc_srcs = {s for s, p in self._policies.items() if p.ioc}
         self._rest_srcs = {s for s, p in self._policies.items() if p.rest_s is not None}
         self._rest: dict[str, _RestOrder] = {}  # 종목 → 걸어두기 주문 (최대 1개)
-        self._rest_startup: dict[str, list[tuple[str, str]]] = {}  # 재시작 미체결 취소 대기 — ticker → [(정규, 원래)]
-        self._rest_startup_done = False
+        self._rest_init = False  # 첫 성공 조회 때 재시작 주문 심기 (1회)
         self._rest_warn: set[str] = set()  # 돈 부족 로그 보낸 종목 (1회)
         self._ioc_last: dict[str, datetime] = {}  # 종목 → 마지막 IOC 송신 시각
         self._ioc_inflight: dict[str, int] = {}  # 종목 → 아직 조회로 확인 안 된 마지막 송신 금액(qty×limit)
@@ -852,6 +851,8 @@ class Engine:
                         for s in self._close_dt:
                             self._close_pending[s] = hhmm
                     close_attempted = ok
+                    if self._rest_srcs:
+                        self._cancel_buys(self._rest_srcs, self._io.day_rows(), "예외 매수취소")
             except Exception as exc2:
                 print(f"{self._tag} 예외 정리 중 추가 예외: {exc2!r}", flush=True)
             self.stats["fatal"] = repr(exc)
@@ -863,6 +864,9 @@ class Engine:
             else:
                 tail = "신규 매수 중단"
             body = f"{self._tag} {self.E}\n예외로 중단: {exc!r}\n{tail}"
+            rest_left = sorted(t for t, st in self._rest.items() if st.cancel_at is None)
+            if rest_left:
+                body += f"\n걸어두기 취소 미확인: {','.join(rest_left)}"
             print(body, flush=True)
             self._notify(headline(HEADLINE_FAIL, "데이트레이딩", self._alert_stage,
                                   "예외로 중단", body=body))
@@ -985,7 +989,7 @@ class Engine:
             self._finish_leftover()
         if (now >= self._finish_dt and not self._pending_cancel
                 and not self._fill_recheck and not self._close_pending
-                and not self._rest and not self._rest_startup):
+                and not self._rest):
             late = {(self.cands.get(t) or {}).get("src") for t in self.watching}
             late = {s for s in late if s in self._end_dt and self._end_dt[s] > self._finish_dt}
             if not late or all(now >= self._end_dt[s] for s in late):
@@ -1034,6 +1038,8 @@ class Engine:
                     and (now - max(self._finish_dt, self._refresh_fail_since)).total_seconds() >= REFRESH_FAIL_QUIT_S):
                 self._refresh_fail_warned = True
                 msg = f"{self._finish_hhmm} 이후 체결 조회 5분 연속 실패 — 종료"
+                if self._rest:
+                    msg += f" (걸어두기 {','.join(sorted(self._rest))})"
                 self.stats["errors"].append(msg)
                 body = f"{self._tag} {self.E}\n{msg}"
                 print(body, flush=True)
@@ -1077,26 +1083,30 @@ class Engine:
         return True
 
     def _rest_after_refresh(self, now: datetime) -> None:
-        """신선한 조회 뒤 걸어두기 처리 — 재시작 미체결 수집·끝난 주문 정리."""
-        if not self._rest_startup_done:
-            self._rest_startup_done = True
+        """신선한 조회 뒤 걸어두기 처리 — 첫 성공 때 재시작 주문 심기·끝난 주문 정리."""
+        if not self._rest_init:
+            self._rest_init = True
             for r in self._io.day_rows() or []:
-                if r.get("src") not in self._rest_srcs or not r.get("ord1"):
+                if r.get("src") not in self._rest_srcs:
                     continue
                 t = r.get("ticker")
-                if not t or t in self._rest:
+                ol = ords(r, "ord1")
+                if not t or t in self._rest or not ol:
                     continue
-                for o in ords(r, "ord1"):
-                    nno = normalize_order_no(o)
-                    if nno in (self.ub or {}):
-                        self._rest_startup.setdefault(t, []).append((nno, o))
-        else:
-            for t, lst in list(self._rest_startup.items()):
-                for nno, orig in list(lst):
-                    if nno not in (self.ub or {}):
-                        lst.remove((nno, orig))
-                if not lst:
-                    self._rest_startup.pop(t, None)
+                q1 = r.get("q1")
+                if q1 is None or buy_fill(r, self.bf)[0] >= q1:
+                    continue
+                ub = self.ub or {}
+                pick = next((o for o in reversed(ol)
+                             if normalize_order_no(o) in ub), ol[-1])
+                nno = normalize_order_no(pick)
+                other = sum(((self.bf or {}).get(normalize_order_no(o)) or {}).get("qty") or 0
+                            for o in ol if o != pick)
+                limit = r.get("e1") or (self.cands.get(t) or {}).get("limit") or 0
+                rs = self._policies[r["src"]].rest_s
+                tot = ((self.bf or {}).get(nno) or {}).get("qty") or 0
+                self._rest[t] = _RestOrder(nno, pick, r["src"], q1 - other, limit,
+                                           now - timedelta(seconds=rs), immediate=tot)
         for t, st in list(self._rest.items()):
             tot = ((self.bf or {}).get(st.nno) or {}).get("qty") or 0
             if st.immediate is None and now >= st.sent_at + timedelta(seconds=IOC_SETTLE_S):
@@ -1116,8 +1126,6 @@ class Engine:
     def _ioc_settled(self, t: str) -> bool:
         """IOC 확정 여부 — 송신 IOC_SETTLE_S 뒤 조회가 있어야 확정 (체결 반영 지연 대비)."""
         if t in self._rest:
-            return False
-        if self._rest_startup.get(t):
             return False
         last = self._ioc_last.get(t)
         return (self._last_fresh_at is not None and last is not None
@@ -1232,6 +1240,9 @@ class Engine:
     def _buy_cancel_fail(self, no: str, t: str) -> None:
         """매수 취소 미확인 — 재시도 대기 등록. stats errors 는 처음 한 번만."""
         nno = normalize_order_no(no)
+        for st in self._rest.values():
+            if st.nno == nno and st.failed_at is None:
+                st.failed_at = self._clock.now()
         if nno not in self._pending_cancel:
             self._pending_cancel[nno] = (no, t)
             self.stats["errors"].append(f"{t} 매수 취소 미확인 — 다음 바퀴 재시도")
@@ -1323,7 +1334,7 @@ class Engine:
                         self.state.set_poke()
                         return
         for t in list(self._ioc_startup):
-            if t in self._rest or self._rest_startup.get(t):
+            if t in self._rest:
                 continue
             if (self.cands.get(t) or {}).get("src") not in self._rest_srcs:
                 continue
@@ -1334,32 +1345,9 @@ class Engine:
                 return
 
     def _rest_cancels(self, now: datetime) -> None:
-        """걸어두기 취소 — 재시작 미체결·산 지 rest_s 지난 주문. 조회 실패 바퀴에도 돈다."""
-        for t, lst in list(self._rest_startup.items()):
-            for nno, orig in list(lst):
-                if nno in self._pending_cancel:
-                    continue
-                if self.ub is not None and nno not in self.ub:
-                    lst.remove((nno, orig))
-                    continue
-                if chase_engine.cancel_confirmed(self._api, orig, t, side="buy"):
-                    lst.remove((nno, orig))
-                    self._buy_cancel_ok(orig, t)
-                    self._ioc_last[t] = self._clock.now()
-                    if self.ub is not None:
-                        self.ub.pop(nno, None)
-                else:
-                    self._buy_cancel_fail(orig, t)
-            if not lst:
-                self._rest_startup.pop(t, None)
-        if not self._rest:
-            return
-        skip = {s for s, dt in self._cancel_dt.items() if now >= dt and s not in self._cancelled}
-        skip |= {s for s in self._close_dt if now >= self._close_dt[s] and s not in self._closed_srcs}
+        """걸어두기 취소 — 산 지 rest_s 지난 주문. 조회 실패 바퀴에도 돈다."""
         for t, st in list(self._rest.items()):
             if st.cancel_at is not None or st.nno in self._pending_cancel:
-                continue
-            if st.src in skip:
                 continue
             rs = self._policies[st.src].rest_s
             if rs is None or now < st.sent_at + timedelta(seconds=rs):
@@ -1439,10 +1427,14 @@ class Engine:
     def _apply_fallback(self, t: str, c: dict) -> bool:
         """첫 매수 시도 실패(pre_buy False·max_orders 상한) 때 후보 교체.
         fallback 있으면 {**c, **fallback}(fallback 키 제거)로 바꾸고 True.
+        원장에 ord1 있는 종목은 안 바꿈(False) — fallback 없는 후보와 같은 처리.
         slots_full 뒤 공용 src 전환이면 감시에서 뺌."""
         fb = c.get("fallback")
         if not isinstance(fb, dict) or not fb:
             return False
+        for r in self._io.day_rows() or []:
+            if r.get("ticker") == t and r.get("ord1"):
+                return False
         new = {**c, **fb}
         new.pop("fallback", None)
         self.cands[t] = new
