@@ -29,9 +29,13 @@ class FakeClock:
 class FakeState:
     def __init__(self):
         self.calls = []
+        self.alt_calls = []
 
     def update_alt(self, t, px, traded):
         self.calls.append((t, px, traded))
+
+    def alt_link(self, key, up):
+        self.alt_calls.append((key, up))
 
 
 class FakeWS:
@@ -99,6 +103,20 @@ class FakeAsyncio:
         self._n += 1
         t = 1000.0 if self._n == 1 else 1006.0
         return SimpleNamespace(time=lambda: t)
+
+
+class FakeSleepAsyncio:
+    """toss_feed.asyncio 대용 — sleep 호출만 기록하고 바로 복귀."""
+
+    def __init__(self):
+        self.sleeps = []
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+    async def sleep(self, s):
+        self.sleeps.append(s)
+        await asyncio.sleep(0)
 
 
 def _msg(code="005930", px="104500", ts="2026-12-24T11:42:51.916+09:00"):
@@ -272,6 +290,43 @@ class TossFeedTest(unittest.TestCase):
         self.assertFalse(th.is_alive())
         self.assertEqual(len(posts), 2)
         self.assertEqual(state.calls[0][:2], ("005930", 104500))
+
+    def test_alt_link_order(self):
+        codes = [f"{i:06d}" for i in range(150)]
+        sub = json.dumps({"type": "subscriptions", "subscribed": ["x"], "rejected": []})
+        state, *_ = self._run(codes, [[sub], [sub]])
+        self.assertEqual(state.alt_calls[:2], [(0, False), (1, False)])
+        self.assertEqual(sorted(state.alt_calls[2:]), [(0, True), (1, True)])
+
+    def test_auth_revoked_sleeps_before_reconnect(self):
+        stop = threading.Event()
+        state = FakeState()
+        clock = FakeClock(datetime(2026, 12, 24, 11, 42, 52))
+        err = json.dumps({"type": "error", "error": {"code": "auth-revoked"}})
+        posts = []
+
+        def fake_post(url, data=None, timeout=None):
+            posts.append(url)
+            return FakeResp(f"T{len(posts)}")
+
+        def fake_connect(url, additional_headers=None, open_timeout=None):
+            return FakeWS(threading.Event(), [err])
+
+        fake_aio = FakeSleepAsyncio()
+        with patch.dict(os.environ, KEYS), \
+                patch.object(toss_feed.requests, "post", side_effect=fake_post), \
+                patch.object(toss_feed, "websockets", SimpleNamespace(connect=fake_connect)), \
+                patch.object(toss_feed, "asyncio", fake_aio), \
+                patch("builtins.print"):
+            th = threading.Thread(target=toss_feed.run, args=(state, stop, clock),
+                                  kwargs={"codes": ["005930"]}, daemon=True)
+            th.start()
+            self._wait(lambda: any(s == 2 for s in fake_aio.sleeps))
+            stop.set()
+            th.join(timeout=10)
+        self.assertFalse(th.is_alive())
+        self.assertIn(2, fake_aio.sleeps)
+        self.assertIn((0, False), state.alt_calls)
 
 
 if __name__ == "__main__":
