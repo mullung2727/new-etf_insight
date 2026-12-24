@@ -3844,6 +3844,7 @@ class EventOrderTest(unittest.TestCase):
             eng.state.set_poke()
             eng.step(_at(13, 5, 31))  # 부분 체결
             eng.step(_at(13, 15))  # 미체결 취소
+            self.assertTrue(log.flush())
             recs = _read_evs(path)
         evs = [r["ev"] for r in recs]
         self.assertTrue(_is_subseq(evs, ["touch", "judge", "send", "fill", "cancel"]))
@@ -3901,6 +3902,7 @@ class EventQueryTest(unittest.TestCase):
             eng.step(_at(13, 5, 31))  # 재시도 실패 2
             io.fail.clear()
             eng.step(_at(13, 6, 2))  # 성공 — 복구
+            self.assertTrue(log.flush())
             recs = _read_evs(path)
         fails = [r for r in recs if r["ev"] == "query_fail"]
         self.assertEqual([f["streak"] for f in fails], [1, 2])
@@ -3930,6 +3932,7 @@ class EventSkipTest(unittest.TestCase):
             eng.watching.add("111111")
             eng.step(_at(13, 5, 2))  # 상한 — 이유 바뀜 → 기록
             eng.step(_at(13, 5, 3))  # 같은 이유 — 추가 없음 (상한은 감시 유지)
+            self.assertTrue(log.flush())
             recs = _read_evs(path)
         skips = [r for r in recs if r["ev"] == "skip"]
         self.assertEqual([(s["t"], s["why"]) for s in skips],
@@ -4022,6 +4025,7 @@ class EventNoEffectTest(unittest.TestCase):
             log, path = _evlog(tmp, FakeClock(_at(13, 5)))
             eng1, io1 = self._build(log)
             self._drive(eng1, io1)
+            self.assertTrue(log.flush())
             self.assertTrue(_read_evs(path))  # 기록은 남음
         self.assertEqual(io0.calls, io1.calls)
 
@@ -4203,6 +4207,17 @@ class EventWhereTest(unittest.TestCase):
         self.assertEqual([e["at"] for e in errs],
                          ["매수 판정 111111", "체결 조회"])
         self.assertIn("추가 예외", errs[1]["msg"])
+
+
+class StepTickerTest(unittest.TestCase):
+    def test_digit_and_mixed(self):
+        self.assertEqual(we._step_ticker("매수 판정 111111"), "111111")
+        self.assertEqual(we._step_ticker("매수 주문 0039P0"), "0039P0")
+
+    def test_not_ticker(self):
+        for bad in ["정리", "체결 조회", "ABCDEF", "0039p0", "AB12", "1234567"]:
+            with self.subTest(bad=bad):
+                self.assertIsNone(we._step_ticker(bad))
 
 
 if __name__ == "__main__":
