@@ -2412,5 +2412,184 @@ class MinuteCloseBeforeTest(unittest.TestCase):
                 we.minute_close_before(URL, E, "111111", _at(13, 6)))
 
 
+# --- 아래: 두 번째 가격(토스) ---
+
+
+class AltBaseTest(unittest.TestCase):
+    def test_defaults_follow_kiwoom(self):
+        st = we.WatchState()
+        st.update_alt("1", 5000, _at(13, 5))
+        self.assertEqual(st.snapshot_px(), {"1": 5000})
+        self.assertEqual(st.px_src("1"), "키움")
+
+
+class AltBuyTest(unittest.TestCase):
+    def _eng(self, clock):
+        io = FakeIO()
+        eng = we.Engine(E, URL, [_cand("111111")], {"A": _pol()}, io, clock,
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        state=we.MinuteState(clock))
+        return eng, io
+
+    def _kiwoom(self, st, hms, px=5000, t="111111"):
+        line = "data: " + json.dumps({"channel": "0B", "payload": {"item": t, "10": str(px), "20": hms}})
+        we.feed_line(st, line)
+
+    def _touch(self, mprint):
+        lines = [str(c.args[0]) for c in mprint.call_args_list
+                 if c.args and "닿음" in str(c.args[0])]
+        self.assertEqual(len(lines), 1)
+        return lines[0]
+
+    def test_toss_first_then_kiwoom_one_buy(self):
+        clk = FakeClock(_at(13, 5))
+        eng, io = self._eng(clk)
+        eng.state.update_alt("111111", 5000, _at(13, 5))
+        self.assertEqual(eng.state.px_src("111111"), "토스")
+        with patch("builtins.print") as mprint:
+            eng.step(_at(13, 5))
+        self.assertEqual(self._touch(mprint), "[watch] 111111 닿음 5,000 ≤ 5,000 (토스)")
+        self._kiwoom(eng.state, "130500")  # 같은 가격 같은 초 — 와도 매수는 끝난 종목
+        clk.set(_at(13, 5, 1))
+        eng.step(_at(13, 5, 1))
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 5000)])
+
+    def test_kiwoom_first_then_toss_one_buy(self):
+        clk = FakeClock(_at(13, 5))
+        eng, io = self._eng(clk)
+        self._kiwoom(eng.state, "130500")
+        self.assertEqual(eng.state.px_src("111111"), "키움")
+        with patch("builtins.print") as mprint:
+            eng.step(_at(13, 5))
+        self.assertEqual(self._touch(mprint), "[watch] 111111 닿음 5,000 ≤ 5,000 (키움)")
+        eng.state.update_alt("111111", 5000, _at(13, 5))
+        clk.set(_at(13, 5, 1))
+        eng.step(_at(13, 5, 1))
+        self.assertEqual(len([c for c in io.calls if c[0] == "buy"]), 1)
+
+    def test_late_kiwoom_after_toss_ignored_no_buy(self):
+        clk = FakeClock(_at(13, 5))
+        eng, io = self._eng(clk)
+        eng.state.update_alt("111111", 6000, _at(13, 5))  # 지정가 위 최신가
+        with patch("builtins.print"):
+            self._kiwoom(eng.state, "130430", px=5000)  # 30초 늦은 지정가 이하 틱
+        self.assertEqual(eng.state.snapshot_px(), {"111111": 6000})
+        eng.step(_at(13, 5))
+        self.assertEqual([c for c in io.calls if c[0] == "buy"], [])
+
+
+class AltGapTest(unittest.TestCase):
+    def _feed(self, st, clock, now, hms, t="1", px=5000):
+        clock.set(now)
+        line = "data: " + json.dumps({"channel": "0B", "payload": {"item": t, "10": str(px), "20": hms}})
+        we.feed_line(st, line)
+
+    def test_kiwoom_lag_with_toss_no_gap_without_toss_gap(self):
+        with patch("builtins.print"):
+            clock = FakeClock(_at(13, 5))
+            st = we.MinuteState(clock)
+            st.update_alt("1", 5000, _at(13, 5))
+            self._feed(st, clock, _at(13, 5), "130430")
+            self.assertFalse(st.gap_before(_at(13, 5)))
+            clock2 = FakeClock(_at(13, 5))
+            st2 = we.MinuteState(clock2)
+            self._feed(st2, clock2, _at(13, 5), "130430")
+            self.assertTrue(st2.gap_before(_at(13, 5)))
+
+    def test_kiwoom_silent_toss_steady_no_gap(self):
+        clock = FakeClock(_at(13, 4, 50))
+        st = we.MinuteState(clock)
+        tm = _at(13, 4, 50)
+        while tm <= _at(13, 5):
+            clock.set(tm)
+            st.update_alt("1", 5000, tm)
+            tm += timedelta(seconds=1)
+        self.assertFalse(st.gap_before(_at(13, 5)))
+
+    def test_toss_tick_over_3s_dropped(self):
+        clock = FakeClock(_at(13, 5, 10))
+        st = we.MinuteState(clock)
+        st.update_px("1", 6000)
+        st.update_alt("1", 5000, _at(13, 5))  # 10초 늦음
+        self.assertEqual(st.snapshot_px(), {"1": 6000})
+        self.assertEqual(st.px_src("1"), "키움")
+        self.assertIsNone(st._alt_at)
+
+
+class TouchLogTest(unittest.TestCase):
+    def test_first_ioc_send_logs_once(self):
+        io = IocFakeIO()
+        io.buy_res = {"111111": {"order_no": "A", "status": "submitted", "message": ""}}
+        policies = {"A": _pol(ioc=True)}
+        eng = we.Engine(E, URL, [_cand("111111", "A", limit=5000, qty=10)],
+                        policies, io, FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        with patch("builtins.print") as mprint:
+            eng.step(_at(13, 5))
+            io.bf = {"A": {"qty": 6, "price": 4900}}
+            io.buy_res = {"111111": {"order_no": "B", "status": "submitted", "message": ""}}
+            eng.step(_at(13, 5, 31))  # 반복 송신
+        touch = [str(c.args[0]) for c in mprint.call_args_list
+                 if c.args and "닿음" in str(c.args[0])]
+        self.assertEqual(touch, ["[watch] 111111 닿음 5,000 ≤ 5,000 (키움)"])
+        self.assertEqual(len([c for c in io.calls if c[0] == "buy"]), 2)
+
+
+class ExtraFeedsTest(unittest.TestCase):
+    def test_none_runs_as_before(self):
+        io = FakeIO()
+        eng = we.Engine(E, URL, [_cand("111111")], {"A": _pol(end="13:30:00")}, io,
+                        FakeClock(_at(14, 0)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        self.assertEqual(eng._extra_feeds, [])
+        with patch.object(we, "sse_loop", lambda *a, **k: None):
+            stats = eng.run()
+        self.assertIs(stats, eng.stats)
+        self.assertTrue(eng.done)
+
+    def test_exception_in_feed_engine_continues(self):
+        io = FakeIO()
+        seen = []
+
+        def feed(state, stop, clock):
+            seen.append((state, stop, clock))
+            raise RuntimeError("boom")
+
+        eng = we.Engine(E, URL, [_cand("111111")], {"A": _pol(end="13:30:00")}, io,
+                        FakeClock(_at(14, 0)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        extra_feeds=[feed])
+        with patch.object(we, "sse_loop", lambda *a, **k: None), \
+                patch.object(we.traceback, "print_exc") as mte:
+            stats = eng.run()
+        self.assertEqual(len(seen), 1)
+        self.assertIs(seen[0][0], eng.state)
+        self.assertIs(seen[0][2], eng._clock)
+        self.assertEqual(mte.call_count, 1)
+        self.assertIsNone(stats["fatal"])
+        self.assertTrue(eng.done)
+
+    def test_feed_price_triggers_buy(self):
+        io = FakeIO()
+        clk = FakeClock(_at(13, 5))
+
+        def feed(state, stop, clock):
+            while not stop.is_set():
+                state.update_alt("111111", 5000, clock.now())
+                stop.wait(0.05)
+
+        eng = we.Engine(E, URL, [_cand("111111")], {"A": _pol(end="13:10:00")}, io, clk,
+                        max_slots=5, finish_at="13:10:30", tp_price=_tp,
+                        state=we.MinuteState(clk), extra_feeds=[feed])
+        with patch.object(we, "sse_loop", lambda *a, **k: None), \
+                patch("builtins.print"):
+            stats = eng.run()
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 5000)])
+        self.assertIsNone(stats["fatal"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -167,6 +167,36 @@ class WatchState:
         """체결시각 기록 — 기본 상태는 무시한다."""
         return None
 
+    def trade_time(self, hms):
+        """체결시각 파싱 — 시계가 없어 기본은 None."""
+        return None
+
+    def update_alt(self, t: str, px: int, traded) -> None:
+        """두 번째 가격 — 기본은 그대로 반영한다."""
+        self.update_px(t, px)
+
+    def note_src(self, t: str, src: str) -> None:
+        """가격 출처 기록 — 기본 상태는 무시한다."""
+        return None
+
+    def px_src(self, t: str) -> str:
+        """마지막에 반영된 가격 출처 — 기본은 키움."""
+        return "키움"
+
+
+def _parse_trade_time(now: datetime, hms) -> datetime | None:
+    """"20" 체결시각 HHMMSS → now 날짜 그 시각. 없거나 이상하면 None."""
+    try:
+        s = str(hms)
+        if len(s) != 6 or not s.isdigit():
+            return None
+        hh, mm, ss = int(s[0:2]), int(s[2:4]), int(s[4:6])
+        if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+            return None
+        return now.replace(hour=hh, minute=mm, second=ss, microsecond=0)
+    except Exception:
+        return None
+
 
 class MinuteState(WatchState):
     """분별 종가 기억 상태 — 현재 분 직전까지의 마지막 가격을 기억한다. 락 재진입 불가라 부모 update_px 를 락 안에서 부르지 않는다."""
@@ -183,6 +213,9 @@ class MinuteState(WatchState):
         self._lag_start = None
         self._lag_max = 0.0
         self._lag_last = None
+        self._newest: dict[str, datetime] = {}
+        self._alt_at = None
+        self._src: dict[str, str] = {}
 
     @staticmethod
     def _minkey(now: datetime) -> datetime:
@@ -211,30 +244,67 @@ class MinuteState(WatchState):
                         self._evicted = old
             self.last_px[t] = px
 
+    def trade_time(self, hms):
+        return _parse_trade_time(self._clock.now(), hms)
+
+    def is_old(self, t: str, traded: datetime) -> bool:
+        """traded(초 버림)가 그 종목 최신 체결보다 앞이면 True. 아니면 최신 갱신 후 False."""
+        traded = traded.replace(microsecond=0)
+        with self._lock:
+            prev = self._newest.get(t)
+            if prev is not None:
+                if (traded.tzinfo is None) != (prev.tzinfo is None):
+                    traded = traded.replace(tzinfo=prev.tzinfo)
+                if traded < prev:
+                    return True
+            self._newest[t] = traded
+            return False
+
+    def update_alt(self, t: str, px: int, traded: datetime) -> None:
+        """두 번째 가격 — 3초 넘게 늦거나 오래된 체결이면 버린다."""
+        now = self._clock.now()
+        if (traded.tzinfo is None) != (now.tzinfo is None):
+            traded = traded.replace(tzinfo=now.tzinfo)
+        if (now - traded).total_seconds() > FEED_GAP_S:
+            return
+        with self._lock:
+            self._alt_at = now
+        if self.is_old(t, traded):
+            return
+        self.update_px(t, px)
+        self.note_src(t, "토스")
+
+    def note_src(self, t: str, src: str) -> None:
+        with self._lock:
+            self._src[t] = src
+
+    def px_src(self, t: str) -> str:
+        with self._lock:
+            return self._src.get(t, "키움")
+
     def note_trade_time(self, hms) -> None:
-        """체결시각이 늦으면 그 구간을 수신 공백으로 넣는다."""
+        """체결시각이 늦으면 그 구간을 수신 공백으로 넣는다. 두 번째 가격이 살아 있으면 공백으로 안 본다."""
         try:
             now = self._clock.now()
-            s = str(hms)
-            if len(s) != 6 or not s.isdigit():
+            traded = _parse_trade_time(now, hms)
+            if traded is None:
                 return
-            hh, mm, ss = int(s[0:2]), int(s[2:4]), int(s[4:6])
-            if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
-                return
-            traded = now.replace(hour=hh, minute=mm, second=ss, microsecond=0)
             lag = (now - traded).total_seconds()
         except Exception:
             return
         msg = None
         try:
             with self._lock:
+                alt_alive = (self._alt_at is not None
+                             and (now - self._alt_at).total_seconds() <= FEED_GAP_S)
                 if lag > FEED_GAP_S:
-                    if self._gaps and self._gaps[-1][1] >= traded:
-                        st, _en = self._gaps[-1]
-                        self._gaps[-1] = (min(st, traded), now)
-                    else:
-                        self._gaps.append((traded, now))
-                    self._prune_gaps(now)
+                    if not alt_alive:
+                        if self._gaps and self._gaps[-1][1] >= traded:
+                            st, _en = self._gaps[-1]
+                            self._gaps[-1] = (min(st, traded), now)
+                        else:
+                            self._gaps.append((traded, now))
+                        self._prune_gaps(now)
                     if self._lag_start is None:
                         self._lag_start = now
                         self._lag_max = lag
@@ -426,9 +496,20 @@ def feed_line(state: WatchState, line: str) -> None:
     except Exception:
         pass
     try:
+        if hasattr(state, "is_old"):
+            traded = state.trade_time(p.get("20"))
+            if traded is not None and state.is_old(t, traded):
+                return
+    except Exception:
+        pass
+    try:
         state.update_px(t, px)
     except Exception:
         return
+    try:
+        state.note_src(t, "키움")
+    except Exception:
+        pass
 
 
 def sse_loop(url: str, state: WatchState, stop: threading.Event, clock,
@@ -543,7 +624,8 @@ class Engine:
                  alert_stage: str | None = None, slot: int | None = None,
                  ncand: int = 0, notify=None, day_budget: int | None = None,
                  state: WatchState | None = None,
-                 late: LateOpens | None = None):
+                 late: LateOpens | None = None,
+                 extra_feeds: list[Callable] | None = None):
         if tp_price is None and any(p.tp_mult is not None for p in policies.values()):
             raise ValueError("tp_mult 정책을 쓰려면 tp_price(fp, close_D, mult) 호출 가능 객체가 필요")
         self.E, self.url = E, url
@@ -615,6 +697,7 @@ class Engine:
         self._finish_hhmm = finish_at[:5]
         self.state = state if state is not None else WatchState()
         self._late = late
+        self._extra_feeds = list(extra_feeds or [])
         self.slots_full = False
         self.finished_leftover = False
         self.done = False
@@ -634,10 +717,17 @@ class Engine:
         """체결 재확인 대기 중인지. _fill_recheck 이 비어 있지 않으면 True (읽기 전용)."""
         return bool(self._fill_recheck)
 
+    def _run_feed(self, feed, stop) -> None:
+        """두 번째 가격 스레드 — 안에서 죽어도 엔진에 영향 없다."""
+        try:
+            feed(self.state, stop, self._clock)
+        except Exception:
+            traceback.print_exc()
+
     def run(self) -> dict:
-        """구독 → SSE 스레드 → 루프 → 해제 → 요약 알림. 반환 = stats."""
+        """구독 → SSE·추가 피드 스레드 → 루프 → 해제 → 요약 알림. 반환 = stats."""
         stop = threading.Event()
-        th = None
+        ths: list[threading.Thread] = []
         try:
             if self.cands:
                 self._io.subscribe(sorted(self.cands))
@@ -652,6 +742,12 @@ class Engine:
                                   args=(self.url, self.state, stop, self._clock),
                                   kwargs={"tag": self._tag})
             th.start()
+            ths.append(th)
+            for feed in self._extra_feeds:
+                fth = threading.Thread(target=self._run_feed, daemon=True,
+                                       args=(feed, stop))
+                fth.start()
+                ths.append(fth)
             while not self.done:
                 self.step(self._clock.now())
                 if not self.done:
@@ -697,7 +793,7 @@ class Engine:
             if self._late is not None:
                 self._late.stop()
             stop.set()
-            if th is not None:
+            for th in ths:
                 th.join(timeout=5)
             try:
                 self._io.unsubscribe_all()
@@ -1134,6 +1230,7 @@ class Engine:
                 q = self._cap_order_qty(c, q)
                 if q <= 0:
                     continue
+                print(f"{self._tag} {t} 닿음 {last:,} ≤ {c['limit']:,} ({self.state.px_src(t)})", flush=True)
                 res = self._io.buy(t, q, c["limit"], ioc=True)
                 if res.get("status") in ("submitted", "dry_run") and res.get("order_no"):
                     self.stats["ordered"].append(t)
@@ -1216,6 +1313,7 @@ class Engine:
             if q <= 0:
                 print(f"{self._tag} {t} 하루 총액 남은 금액 부족 — 안 삼", flush=True)
                 continue
+            print(f"{self._tag} {t} 닿음 {last:,} ≤ {c['limit']:,} ({self.state.px_src(t)})", flush=True)
             res = self._io.buy(t, q, c["limit"])
             if res.get("status") in ("submitted", "dry_run") and res.get("order_no"):
                 self.stats["ordered"].append(t)
