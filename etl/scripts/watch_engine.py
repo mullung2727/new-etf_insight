@@ -835,6 +835,19 @@ class Engine:
             self._closed_srcs.update(self._close_dt)
             close_attempted = False
             try:
+                for t, st in list(self._rest.items()):
+                    if st.cancel_at is not None:
+                        continue
+                    fq = ((self.bf or {}).get(st.nno) or {}).get("qty") or 0
+                    if fq >= st.qty:
+                        continue
+                    try:
+                        ok = chase_engine.cancel_confirmed(self._api, st.orig, t, side="buy")
+                        print(f"{self._tag} 예외 매수취소 {t} → {'확인' if ok else '미확인'}", flush=True)
+                        if ok:
+                            self._buy_cancel_ok(st.orig, t)
+                    except Exception as exc3:
+                        print(f"{self._tag} 예외 매수취소 {t} 실패: {exc3!r}", flush=True)
                 refreshed = False
                 for i in range(3):
                     if i:
@@ -851,8 +864,6 @@ class Engine:
                         for s in self._close_dt:
                             self._close_pending[s] = hhmm
                     close_attempted = ok
-                    if self._rest_srcs:
-                        self._cancel_buys(self._rest_srcs, self._io.day_rows(), "예외 매수취소")
             except Exception as exc2:
                 print(f"{self._tag} 예외 정리 중 추가 예외: {exc2!r}", flush=True)
             self.stats["fatal"] = repr(exc)
@@ -1345,13 +1356,21 @@ class Engine:
                 return
 
     def _rest_cancels(self, now: datetime) -> None:
-        """걸어두기 취소 — 산 지 rest_s 지난 주문. 조회 실패 바퀴에도 돈다."""
+        """걸어두기 취소 — 산 지 rest_s 지났거나 매수 취소 시각 지남. 조회 실패 바퀴에도 돈다."""
         for t, st in list(self._rest.items()):
             if st.cancel_at is not None or st.nno in self._pending_cancel:
                 continue
             rs = self._policies[st.src].rest_s
-            if rs is None or now < st.sent_at + timedelta(seconds=rs):
+            if rs is None:
                 continue
+            rest_due = now >= st.sent_at + timedelta(seconds=rs)
+            cdt = self._cancel_dt.get(st.src)
+            cancel_due = cdt is not None and now >= cdt
+            if not (rest_due or cancel_due):
+                continue
+            if (cancel_due and not rest_due and st.src not in self._cancelled
+                    and self._refresh_fail_at is None):
+                continue  # 조회 되는 바퀴 취소 시각분은 _cancel_src 가 처리 — 중복 취소 방지
             if st.last_try is not None and (now - st.last_try).total_seconds() < 1:
                 continue
             fq = ((self.bf or {}).get(st.nno) or {}).get("qty") or 0
