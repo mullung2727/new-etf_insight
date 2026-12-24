@@ -11,7 +11,7 @@ $env:PYTHONUTF8 = "1"
 $env:PYTHONPATH = "..;."
 $ErrorActionPreference = "Continue"
 & ".venv\Scripts\python.exe" -m research.private.wide_dip.live.watch `
-  "--broker-url" "http://127.0.0.1:8002" `
+  "--broker-url" "http://127.0.0.1:8001" "--data-url" "http://127.0.0.1:8002" `
   *>> (Join-Path $logDir "wide-watch-$date.log")
 $code = $LASTEXITCODE
 $ErrorActionPreference = "Stop"

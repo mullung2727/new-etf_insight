@@ -8,7 +8,7 @@ Do not duplicate them here.
 
 ## Purpose
 
-Intraday watch worker on the HIGH52 account broker (`http://localhost:8002`).
+Orders on the existing account broker (:8001), market data from :8002.
 The Windows Task starts 08:45 and the worker posts its own Discord summary.
 
 Strategy rules and parameters are private (`research/private/`, gitignored) and
