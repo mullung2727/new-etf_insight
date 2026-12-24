@@ -662,6 +662,36 @@
       }
     },
     {
+      "id": "5d0f6c1e-3a52-4a7e-9c1b-7f2e8b1d1224",
+      "name": "rebound-rev-check",
+      "description": "Mon-Fri 09:01 start; verify the rebound rev watch worker started watching, alert + restart it once if missing (never places orders itself)",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "1 9 * * 1-5",
+        "tz": "Asia/Seoul"
+      },
+      "instructionFile": "ops/batches/rebound-rev-check.md",
+      "timeoutSeconds": 7200,
+      "runNote": "Windows Task Scheduler is authoritative. Never places orders itself.",
+      "windowsTask": {
+        "enabled": true,
+        "taskPath": "\\new-etf_insight\\",
+        "taskName": "rebound-rev-check",
+        "xmlFile": "ops/scheduled-tasks/rebound-rev-check.xml",
+        "runnerScript": "ops/scheduled-tasks/run-rebound-rev-check.ps1",
+        "delivery": {
+          "kind": "discordWebhook",
+          "env": "DISCORD_WEBHOOK_URL"
+        }
+      },
+      "delivery": {
+        "mode": "announce",
+        "channel": "discord",
+        "to": "1513799139715190854"
+      }
+    },
+    {
       "id": "c7a41d50-bc7b-4e76-a0dc-196e851356b7",
       "name": "rebound-exit",
       "description": "Mon-Fri 09:00 start; rebound private-strategy exit worker 09:00-15:31 on the existing account broker :8001",
