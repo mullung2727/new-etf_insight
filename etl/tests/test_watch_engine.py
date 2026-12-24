@@ -2915,6 +2915,21 @@ class FallbackTest(unittest.TestCase):
                          [("buy", "111111", 10, 5000, True)])
         self.assertEqual(io.day_rows()[0]["ord1"], "A,B")
 
+    def test_ledger_order_blocks_switch(self):
+        io = FakeIO(rows=[_row("111111", src="O", ord1="O1")])
+        policies = {"O": _pol(own_slots=True, max_orders=1), "B": _pol()}
+        c = _cand("111111", "O", limit=5000, qty=10,
+                  fallback={"src": "B", "limit": 4000, "qty": 10})
+        eng = we.Engine(E, URL, [c], policies, io, FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        self.assertEqual(eng._src_n["O"], 1)
+        eng.state.update_px("111111", 5000)
+        eng.step(_at(13, 5))
+        self.assertEqual([x for x in io.calls if x[0] == "buy"], [])
+        self.assertEqual(eng.cands["111111"]["src"], "O")
+        self.assertIn("fallback", eng.cands["111111"])
+        self.assertIn("111111", eng.watching)
+
 
 class FallbackValidationTest(unittest.TestCase):
     def test_unknown_src_raises(self):
@@ -3119,10 +3134,12 @@ class RestTest(unittest.TestCase):
             return orig(side)
 
         with patch.object(io, "fills", side_effect=fail_buy):
+            eng.state.set_poke()
             now = t0 + timedelta(seconds=10)
             clk.set(now)
             eng.step(now)
         self.assertEqual(len([c for c in io.calls if c[0] == "cancel"]), 1)
+        self.assertEqual(eng._refresh_fail_at, now)
 
     def test_i_slot_held_then_freed(self):
         io = IocFakeIO()
@@ -3193,12 +3210,14 @@ class RestTest(unittest.TestCase):
         eng.step(t0)
         self.assertEqual([c for c in io.calls if c[0] == "buy"], [])
         self.assertEqual(len([c for c in io.calls if c[0] == "cancel"]), 1)
+        self.assertEqual(eng._rest["111111"].cancel_at, t0)
         now = t0 + timedelta(seconds=2.5)
         clk.set(now)
         eng.step(now)
         buys = [c for c in io.calls if c[0] == "buy"]
         self.assertEqual(buys, [("buy", "111111", 10, 5000, False)])
         self.assertEqual(io.day_rows()[0]["ord1"], "A,B")
+        self.assertEqual(eng._rest["111111"].orig, "B")
 
     def test_l_hanging_query_count(self):
         io = IocFakeIO()
@@ -3427,7 +3446,8 @@ class RestTest(unittest.TestCase):
         clk.set(t1)
         eng.step(t1)  # 첫 조회+취소 확인 — 취소+2초 전이라 재송신 없음
         self.assertEqual([c for c in io.calls if c[0] == "buy"], [])
-        self.assertEqual(eng._ioc_last["111111"], t1)
+        self.assertEqual(len([c for c in io.calls if c[0] == "cancel"]), 1)
+        self.assertEqual(eng._rest["111111"].cancel_at, t1)
         io.bf[norm("A")] = {"qty": 4, "price": 4900}  # 취소 확인 뒤 늦은 체결분이 다음 조회에 나타남
         io.buy_res = {"111111": {"order_no": "B", "status": "submitted", "message": ""}}
         now = t1 + timedelta(seconds=2.5)
@@ -3436,6 +3456,7 @@ class RestTest(unittest.TestCase):
         buys = [c for c in io.calls if c[0] == "buy"]
         self.assertEqual(buys, [("buy", "111111", 6, 5000, False)])
         self.assertEqual(io.day_rows()[0]["ord1"], "A,B")
+        self.assertEqual(eng._rest["111111"].orig, "B")
 
     def test_v_startup_budget_warn_silent(self):
         io = IocFakeIO(rows=[_row("111111", "A", ord1="A", st1="submitted")])
@@ -3450,6 +3471,214 @@ class RestTest(unittest.TestCase):
         texts = " ".join(str(c.args[0]) for c in mprint.call_args_list if c.args)
         self.assertNotIn("돈 부족", texts)
         self.assertEqual([c for c in io.calls if c[0] == "buy"], [])
+
+
+class RestRestartSeedTest(unittest.TestCase):
+    def test_late_ub_no_send_until_cancelled(self):
+        io = IocFakeIO(rows=[_row("111111", "A", ord1="A", st1="submitted")])
+        io.buy_res = {"111111": {"order_no": "B", "status": "submitted",
+                                 "message": ""}}
+        clk = FakeClock(_at(13, 5))
+        eng = _rest_eng(io, clk)
+        eng.state.update_px("111111", 5000)
+        t0 = _at(13, 5)
+        clk.set(t0)
+        with patch.object(we.chase_engine, "cancel_confirmed",
+                          side_effect=[False, True]) as cc:
+            eng.step(t0)  # 첫 조회에 없음 → 마지막 번호로 심고 취소 실패
+            self.assertEqual(eng._rest["111111"].orig, "A")
+            self.assertEqual([c for c in io.calls if c[0] == "buy"], [])
+            self.assertEqual(cc.call_count, 1)
+            io.ub[norm("A")] = {"ticker": "111111", "oso_qty": 10}  # 다음 조회에 나타남
+            now = t0 + timedelta(seconds=2.5)
+            clk.set(now)
+            eng.state.set_poke()
+            eng.step(now)  # 목록에 있어 못 끝냄 → 취소 재시도 확인
+            self.assertEqual([c for c in io.calls if c[0] == "buy"], [])
+            self.assertEqual(cc.call_count, 2)
+            self.assertIn("111111", eng._rest)
+            now = t0 + timedelta(seconds=5)
+            clk.set(now)
+            eng.state.set_poke()
+            eng.step(now)  # 취소+2초 뒤 조회 → 끝 + 재송신
+            self.assertEqual(cc.call_count, 2)
+        buys = [c for c in io.calls if c[0] == "buy"]
+        self.assertEqual(buys, [("buy", "111111", 10, 5000, False)])
+        self.assertEqual(io.day_rows()[0]["ord1"], "A,B")
+
+    def test_restart_cancelled_resend_after_settle(self):
+        io = IocFakeIO(rows=[_row("111111", "A", ord1="A", st1="submitted")])
+        io.buy_res = {"111111": {"order_no": "B", "status": "submitted",
+                                 "message": ""}}
+        clk = FakeClock(_at(13, 5))
+        eng = _rest_eng(io, clk)
+        eng.state.update_px("111111", 5000)
+        t0 = _at(13, 5)
+        clk.set(t0)
+        with patch.object(io, "cancel", return_value=False) as mcancel:
+            eng.step(t0)  # 마지막 주문 이미 취소됨 → 취소 실패 1번
+            self.assertIn("111111", eng._rest)
+            self.assertEqual(mcancel.call_count, 1)
+            self.assertEqual([c for c in io.calls if c[0] == "buy"], [])
+            now = t0 + timedelta(seconds=2.5)
+            clk.set(now)
+            eng.state.set_poke()
+            eng.step(now)  # 2초 뒤 조회로 풀림 + 재송신
+            self.assertEqual(mcancel.call_count, 1)
+        buys = [c for c in io.calls if c[0] == "buy"]
+        self.assertEqual(buys, [("buy", "111111", 10, 5000, False)])
+        self.assertEqual(io.day_rows()[0]["ord1"], "A,B")
+
+    def test_restart_full_fill_no_state(self):
+        io = IocFakeIO(rows=[_row("111111", "A", ord1="A", st1="submitted")],
+                       bf={"A": {"qty": 10, "price": 4900}})
+        clk = FakeClock(_at(13, 5))
+        eng = _rest_eng(io, clk)
+        eng.state.update_px("111111", 5000)
+        t0 = _at(13, 5)
+        clk.set(t0)
+        eng.step(t0)
+        self.assertNotIn("111111", eng._rest)
+        self.assertEqual([c for c in io.calls if c[0] == "cancel"], [])
+        self.assertEqual([c for c in io.calls if c[0] == "buy"], [])
+
+
+class RestDeadlineFailTest(unittest.TestCase):
+    def test_fail_from_deadline_cancels_after_rest(self):
+        io = IocFakeIO()
+        io.buy_res = {"111111": {"order_no": "a", "status": "submitted",
+                                 "message": ""}}
+        clk = FakeClock(_at(13, 15, 50))
+        eng = we.Engine(E, URL, [_cand("111111", "A")],
+                        {"A": _pol(ioc=True, rest_s=10,
+                                   cancel_unfilled_at="13:15:59")},
+                        io, clk, max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        t0 = _at(13, 15, 50)
+        clk.set(t0)
+        eng.step(t0)
+        io.ub[norm("a")] = {"ticker": "111111", "oso_qty": 10}
+        orig = io.fills
+
+        def fail_buy(side):
+            if side == "buy":
+                return None
+            return orig(side)
+
+        with patch.object(io, "fills", side_effect=fail_buy):
+            t1 = _at(13, 15, 59)
+            clk.set(t1)
+            eng.state.set_poke()
+            eng.step(t1)  # 마감부터 조회 실패 — rest 전이라 취소 없음
+            self.assertEqual([c for c in io.calls if c[0] == "cancel"], [])
+            t2 = _at(13, 16, 0)
+            clk.set(t2)
+            eng.state.set_poke()
+            eng.step(t2)  # rest 지남 → 취소 요청
+        self.assertEqual([c for c in io.calls if c[0] == "cancel"],
+                         [("cancel", "a", "111111")])
+
+
+class RestCancelFailEndTest(unittest.TestCase):
+    def test_deadline_fail_missing_ends_and_done(self):
+        io = IocFakeIO()
+        io.buy_res = {"111111": {"order_no": "a", "status": "submitted",
+                                 "message": ""}}
+        clk = FakeClock(_at(13, 15, 50))
+        eng = we.Engine(E, URL, [_cand("111111", "A")],
+                        {"A": _pol(ioc=True, rest_s=100,
+                                   cancel_unfilled_at="13:15:59")},
+                        io, clk, max_slots=5, finish_at="13:16:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        t0 = _at(13, 15, 50)
+        clk.set(t0)
+        eng.step(t0)
+        io.ub[norm("a")] = {"ticker": "111111", "oso_qty": 10}
+        with patch.object(we.chase_engine, "cancel_confirmed",
+                          return_value=False):
+            t1 = _at(13, 15, 59)
+            clk.set(t1)
+            eng.step(t1)  # 마감 취소 실패 → failed_at 기록
+            self.assertEqual(eng._rest["111111"].failed_at, t1)
+            self.assertIn(norm("a"), eng._pending_cancel)
+            io.ub.pop(norm("a"), None)  # 그 뒤 조회에 주문 없음
+            t2 = _at(13, 16, 0)
+            clk.set(t2)
+            eng.state.set_poke()
+            eng.step(t2)
+            self.assertIn("111111", eng._rest)
+            self.assertFalse(eng.done)
+            t3 = _at(13, 16, 2)
+            clk.set(t3)
+            eng.state.set_poke()
+            eng.step(t3)
+        self.assertNotIn("111111", eng._rest)
+        self.assertEqual(eng._pending_cancel, {})
+        self.assertTrue(eng.done)
+
+
+class ExceptRestTest(unittest.TestCase):
+    def test_exception_cancels_rest_and_lists_unconfirmed(self):
+        notified = []
+        io = IocFakeIO()
+        io.buy_res = {"111111": {"order_no": "a", "status": "submitted",
+                                 "message": ""}}
+        clk = FakeClock(_at(13, 5))
+        eng = we.Engine(E, URL, [_cand("111111", "A")],
+                        {"A": _pol(ioc=True, rest_s=10)},
+                        io, clk, max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        notify=notified.append)
+        eng.state.update_px("111111", 5000)
+        t0 = _at(13, 5)
+        clk.set(t0)
+        eng.step(t0)  # 매수 — 걸어두기 상태 (정리 시각 없음)
+        io.ub[norm("a")] = {"ticker": "111111", "oso_qty": 10}
+        with patch.object(we, "sse_loop", lambda *a, **k: None):
+            with patch.object(we.Engine, "step",
+                              side_effect=RuntimeError("boom")):
+                with patch.object(we.chase_engine, "cancel_confirmed",
+                                  return_value=False) as cc:
+                    stats = eng.run()
+        self.assertEqual(stats["fatal"], "RuntimeError('boom')")
+        self.assertTrue(any(c.args[1:3] == ("a", "111111")
+                            for c in cc.call_args_list))
+        self.assertEqual(len(notified), 1)
+        self.assertIn("111111", notified[0])
+
+
+class RefreshFailRestMsgTest(unittest.TestCase):
+    def test_5min_fail_lists_rest_ticker(self):
+        notified = []
+        io = IocFakeIO()
+        io.buy_res = {"111111": {"order_no": "a", "status": "submitted",
+                                 "message": ""}}
+        clk = FakeClock(_at(13, 40))
+        eng = we.Engine(E, URL, [_cand("111111", "A")],
+                        {"A": _pol(ioc=True, rest_s=10)},
+                        io, clk, max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        notify=notified.append)
+        eng.state.update_px("111111", 5000)
+        t0 = _at(13, 40)
+        clk.set(t0)
+        eng.step(t0)
+        io.ub[norm("a")] = {"ticker": "111111", "oso_qty": 10}
+        orig = io.fills
+
+        def fail_buy(side):
+            if side == "buy":
+                return None
+            return orig(side)
+
+        with patch.object(io, "fills", side_effect=fail_buy):
+            t = _at(13, 41)
+            while t <= _at(13, 55):
+                clk.set(t)
+                eng.step(t)
+                t += timedelta(minutes=1)
+        self.assertIn("111111", eng._rest)
+        self.assertTrue(eng.done)
+        self.assertEqual(len(notified), 1)
+        self.assertIn("111111", notified[0])
 
 
 if __name__ == "__main__":
