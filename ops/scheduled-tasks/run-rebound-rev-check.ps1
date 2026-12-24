@@ -12,8 +12,8 @@ $env:PYTHONUTF8 = "1"
 $env:PYTHONPATH = ".."
 
 # rebound contrarian (rev) watch-start check on the existing account broker (:8001).
-# 09:01: verifies the rev watch worker actually started watching; alerts and restarts it once if missing.
-# Never places orders itself.
+# 09:01: checks the broker realtime subscription count and alerts only.
+# No restart, no orders.
 # 127.0.0.1, not localhost: Python requests tries ::1 first and wastes ~2s per call (broker binds IPv4 only).
 $ErrorActionPreference = "Continue"
 & ".venv\Scripts\python.exe" -m research.private.intraday_rebound.live.rev_check `

@@ -664,7 +664,7 @@
     {
       "id": "5d0f6c1e-3a52-4a7e-9c1b-7f2e8b1d1224",
       "name": "rebound-rev-check",
-      "description": "Mon-Fri 09:01 start; verify the rebound rev watch worker started watching, alert + restart it once if missing (never places orders itself)",
+      "description": "Mon-Fri 09:01 start; check the broker realtime subscription count and alert only (no restart, no orders)",
       "enabled": true,
       "schedule": {
         "kind": "cron",

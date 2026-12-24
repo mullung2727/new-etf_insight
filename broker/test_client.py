@@ -7,6 +7,7 @@ httpx.post / get_token / _config / time을 mock해 HTTP·실대기 없이 제어
 """
 from __future__ import annotations
 
+import copy
 import unittest
 from unittest.mock import patch
 
@@ -190,9 +191,10 @@ class TestAuthRetry(_Base):
         calls = {"n": 0}
         sent: list = []
         body = {"stk_cd": "005930"}
+        want = [copy.deepcopy(body), copy.deepcopy(body)]
 
         def post(*a, **k):
-            sent.append(k.get("json"))
+            sent.append(copy.deepcopy(k.get("json")))
             r = seq[calls["n"]]
             calls["n"] += 1
             return r
@@ -202,7 +204,7 @@ class TestAuthRetry(_Base):
             res = client.request("ka10095", "/ep", body)
         self.assertEqual(res.data["ok"], 1)
         self.assertEqual(calls["n"], 2)
-        self.assertEqual(sent, [body, body])
+        self.assertEqual(sent, want)
 
     def test_kt10000_retries_then_succeeds(self):
         seq = [FakeResp(200, {"return_code": 3, "return_msg": "인증에 실패했습니다[8004]"}),
@@ -210,9 +212,10 @@ class TestAuthRetry(_Base):
         calls = {"n": 0}
         sent: list = []
         body = {"stk_cd": "005930"}
+        want = [copy.deepcopy(body), copy.deepcopy(body)]
 
         def post(*a, **k):
-            sent.append(k.get("json"))
+            sent.append(copy.deepcopy(k.get("json")))
             r = seq[calls["n"]]
             calls["n"] += 1
             return r
@@ -222,7 +225,7 @@ class TestAuthRetry(_Base):
             res = client.request("kt10000", "/ep", body)
         self.assertEqual(res.data["ok"], 1)
         self.assertEqual(calls["n"], 2)
-        self.assertEqual(sent, [body, body])
+        self.assertEqual(sent, want)
 
     def test_ka10095_auth_then_transient_keeps_body(self):
         seq = [FakeResp(200, {"return_code": 3, "return_msg": "인증에 실패했습니다[8004]"}),
@@ -231,9 +234,10 @@ class TestAuthRetry(_Base):
         calls = {"n": 0}
         sent: list = []
         body = {"stk_cd": "005930"}
+        want = [copy.deepcopy(body), copy.deepcopy(body), copy.deepcopy(body)]
 
         def post(*a, **k):
-            sent.append(k.get("json"))
+            sent.append(copy.deepcopy(k.get("json")))
             r = seq[calls["n"]]
             calls["n"] += 1
             return r
@@ -243,7 +247,7 @@ class TestAuthRetry(_Base):
             res = client.request("ka10095", "/ep", body)
         self.assertEqual(res.data["ok"], 1)
         self.assertEqual(calls["n"], 3)
-        self.assertEqual(sent, [body, body, body])
+        self.assertEqual(sent, want)
 
     def test_persistent_8004_raises(self):
         calls = {"n": 0}
@@ -270,6 +274,19 @@ class TestAuthRetry(_Base):
             with self.assertRaises(KiwoomError):
                 client.request("ka10095", "/ep", {})
         self.assertEqual(calls["n"], 1)
+
+    def test_kt10000_persistent_8004_raises_after_one_retry(self):
+        calls = {"n": 0}
+
+        def post(*a, **k):
+            calls["n"] += 1
+            return FakeResp(200, {"return_code": 3, "return_msg": "인증에 실패했습니다[8004]"})
+
+        with patch.object(client, "_MIN_INTERVAL", 0), \
+             patch.object(client.httpx, "post", side_effect=post):
+            with self.assertRaises(KiwoomError):
+                client.request("kt10000", "/ep", {})
+        self.assertEqual(calls["n"], 2)  # 최초1 + 재시도1
 
 
 if __name__ == "__main__":
