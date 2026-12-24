@@ -2871,6 +2871,50 @@ class FallbackTest(unittest.TestCase):
                          [("buy", "444444", 10, 5000)])  # 공용 빔, own 은 상한
         self.assertIn("333333", eng.watching)
 
+    def test_restart_ledger_fallback_src_uses_fallback_price(self):
+        io = IocFakeIO(rows=[_row("111111", src="B", ord1="A")])
+        io.buy_res = {"111111": {"order_no": "B", "status": "submitted",
+                                 "message": ""}}
+        policies = {"A": _pol(ioc=True), "B": _pol(ioc=True)}
+        c = _cand("111111", "A", limit=5000, qty=10,
+                  fallback={"src": "B", "limit": 4000, "qty": 7})
+        eng = we.Engine(E, URL, [c], policies, io, FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        self.assertEqual(eng.cands["111111"]["src"], "B")
+        self.assertEqual(eng.cands["111111"]["limit"], 4000)
+        self.assertEqual(eng.cands["111111"]["qty"], 7)
+        self.assertNotIn("fallback", eng.cands["111111"])
+        eng.state.update_px("111111", 4000)
+        t0 = _at(13, 5)
+        eng.step(t0)
+        self.assertEqual([x for x in io.calls if x[0] == "buy"], [])
+        eng.step(t0 + timedelta(seconds=31))
+        self.assertEqual([x for x in io.calls if x[0] == "buy"],
+                         [("buy", "111111", 7, 4000, True)])
+        self.assertEqual(io.day_rows()[0]["ord1"], "A,B")
+
+    def test_restart_ledger_orig_src_keeps_orig_price(self):
+        io = IocFakeIO(rows=[_row("111111", src="A", ord1="A")])
+        io.buy_res = {"111111": {"order_no": "B", "status": "submitted",
+                                 "message": ""}}
+        policies = {"A": _pol(ioc=True), "B": _pol(ioc=True)}
+        c = _cand("111111", "A", limit=5000, qty=10,
+                  fallback={"src": "B", "limit": 4000, "qty": 7})
+        eng = we.Engine(E, URL, [c], policies, io, FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        self.assertEqual(eng.cands["111111"]["src"], "A")
+        self.assertEqual(eng.cands["111111"]["limit"], 5000)
+        self.assertEqual(eng.cands["111111"]["qty"], 10)
+        self.assertIn("fallback", eng.cands["111111"])
+        eng.state.update_px("111111", 5000)
+        t0 = _at(13, 5)
+        eng.step(t0)
+        self.assertEqual([x for x in io.calls if x[0] == "buy"], [])
+        eng.step(t0 + timedelta(seconds=31))
+        self.assertEqual([x for x in io.calls if x[0] == "buy"],
+                         [("buy", "111111", 10, 5000, True)])
+        self.assertEqual(io.day_rows()[0]["ord1"], "A,B")
+
 
 class FallbackValidationTest(unittest.TestCase):
     def test_unknown_src_raises(self):
