@@ -35,17 +35,30 @@ class FakeState:
 
 
 class FakeWS:
-    """frames 소진되면 stop 걸고 쉼 — wait_for 1초 뒤 루프가 끝난다."""
+    """frames 소진되면 stop 걸고 쉼 — wait_for 1초 뒤 루프가 끝난다.
 
-    def __init__(self, stop, frames):
+    gate=(conns, 기대수): 첫 recv 전에 기대 수만큼 connect 될 때까지
+    0.01초씩 최대 5초 대기 — 첫 연결이 frame 을 먼저 소진하는 것 방지.
+    """
+
+    def __init__(self, stop, frames, gate=None):
         self._stop = stop
         self._frames = list(frames)
+        self._gate = gate
+        self._gate_done = False
         self.sent = []
 
     async def send(self, msg):
         self.sent.append(msg)
 
     async def recv(self):
+        if not self._gate_done and self._gate is not None:
+            self._gate_done = True
+            conns, expected = self._gate
+            for _ in range(500):
+                if len(conns) >= expected:
+                    break
+                await asyncio.sleep(0.01)
         if self._frames:
             return self._frames.pop(0)
         self._stop.set()
@@ -109,7 +122,7 @@ class TossFeedTest(unittest.TestCase):
 
         def fake_connect(url, additional_headers=None, open_timeout=None):
             conns.append((url, additional_headers, open_timeout))
-            ws = FakeWS(stop, next(it, []))
+            ws = FakeWS(stop, next(it, []), (conns, len(ws_frames)))
             wss.append(ws)
             return ws
 
@@ -206,7 +219,7 @@ class TossFeedTest(unittest.TestCase):
 
         def fake_connect(url, additional_headers=None, open_timeout=None):
             conns.append(additional_headers)
-            return FakeWS(threading.Event(), [err])  # stop 은 호출자가 건다
+            return FakeWS(threading.Event(), [err], (conns, 2))  # stop 은 호출자가 건다
 
         with patch.dict(os.environ, KEYS), \
                 patch.object(toss_feed.requests, "post", side_effect=fake_post), \
