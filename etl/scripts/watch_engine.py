@@ -2011,10 +2011,12 @@ class Engine:
             for o in ords(r):
                 if normalize_order_no(o) not in (self.us or {}):
                     continue
-                ok = chase_engine.cancel_confirmed(self._api, o, t, side="sell")
-                print(f"{self._tag} [{label}] {hhmm} 익절취소 {t} {o} → {'확인' if ok else '미확인'}",
-                      flush=True)
-                confirmed = confirmed and ok
+                with self._step(f"익절 취소 {t}"):
+                    ok, ms = self._timed(chase_engine.cancel_confirmed, self._api, o, t, side="sell")
+                    self._ev("cancel", t=t, no=o, ok=ok, ms=ms, why="익절취소")
+                    print(f"{self._tag} [{label}] {hhmm} 익절취소 {t} {o} → {'확인' if ok else '미확인'}",
+                          flush=True)
+                    confirmed = confirmed and ok
             if not confirmed:
                 unconfirmed.add(t)
                 self._err(f"{t} 익절 취소 미확인 — 시장가 안 냄", t=t)

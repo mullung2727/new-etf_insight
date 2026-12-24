@@ -3888,6 +3888,34 @@ class EventOrderTest(unittest.TestCase):
         self.assertIn("ordered", end["stats"])
 
 
+class EventCloseCancelTest(unittest.TestCase):
+    def test_tp_cancel_leaves_cancel_event_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clk = FakeClock(_at(13, 45))
+            io = FakeIO(rows=[_row("111111", q1=10, sell_ord="S1", tp_price=5200,
+                                   sell_status="tp_open")],
+                        bf={"B_111111": {"qty": 10, "price": 5000}},
+                        us={"S1": {"ticker": "111111", "oso_qty": 10}},
+                        trad={"111111": 10})
+            log, path = _evlog(tmp, clk)
+            eng = we.Engine(E, URL, [_cand("111111")],
+                            {"A": _pol(tp_mult=1.04, close_at="13:45:00")},
+                            io, clk, max_slots=5, finish_at="13:50:00",
+                            tp_price=_tp, events=log)
+            with patch.object(we.chase_engine, "cancel_confirmed",
+                              return_value=True) as cc:
+                self.assertTrue(eng._close_srcs({"A"}, io.day_rows(), "13:45"))
+            self.assertEqual(cc.call_count, 1)
+            self.assertTrue(log.flush())
+            recs = _read_evs(path)
+        cancels = [r for r in recs if r["ev"] == "cancel"]
+        self.assertEqual(len(cancels), 1)
+        c = cancels[0]
+        self.assertEqual((c["t"], c["no"], c["ok"], c["why"]),
+                         ("111111", "S1", True, "익절취소"))
+        self.assertIn("ms", c)
+
+
 class EventQueryTest(unittest.TestCase):
     def test_fail_streak_and_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4060,6 +4088,7 @@ class EventRecordSafeTest(unittest.TestCase):
             with patch.object(we.Engine, "_snap_live",
                               side_effect=RuntimeError("snap boom")):
                 eng.step(_at(13, 5))  # snap 계산 터져도 바퀴 계속
+            self.assertTrue(log.flush())
         self.assertEqual([c for c in io.calls if c[0] == "buy"],
                          [("buy", "111111", 10, 5000)])
 
@@ -4075,6 +4104,7 @@ class EventRecordSafeTest(unittest.TestCase):
             with patch.object(we.Engine, "_ev_budget_left",
                               side_effect=RuntimeError("left boom")):
                 eng.step(_at(13, 5))  # snap 쪽 남은 금액 계산 터져도 계속
+            self.assertTrue(log.flush())
         self.assertEqual([c for c in io.calls if c[0] == "buy"],
                          [("buy", "111111", 10, 5000)])
 
@@ -4091,6 +4121,7 @@ class EventRecordSafeTest(unittest.TestCase):
                               side_effect=RuntimeError("spent boom")):
                 with self.assertRaises(RuntimeError):
                     eng.step(_at(13, 5))  # _budget_qty 경로는 그대로 올림
+            self.assertTrue(log.flush())
         self.assertEqual([c for c in io.calls if c[0] == "buy"], [])
 
     def test_fatal_note_boom_still_cancels_rest(self):
