@@ -90,6 +90,24 @@ class SrcPolicy:
     make_row: Callable[[dict, str, str], dict] | None = None   # (cand, order_no, status) → 원장 행. None 이면 기본 행
     ioc: bool = False  # True 면 닿을 때마다 남은 수량을 IOC 로 (broker order_type "ioc"). 원장 ord1 은 쉼표 목록
     own_slots: bool = False  # True 면 공용 자리(max_slots) 계산에서 빠지고 자기 max_orders 로만 제한
+    rest_s: float | None = None  # 걸어두기 초. ioc=True 에서만. None 이면 기존 IOC 와 같음
+
+
+@dataclass
+class _RestOrder:
+    """걸어두기 주문 1건 — 종목당 최대 1개."""
+
+    nno: str
+    orig: str
+    src: str
+    qty: int
+    limit: int
+    sent_at: datetime
+    cancel_at: datetime | None = None
+    immediate: int | None = None
+    last_try: datetime | None = None
+    failed_at: datetime | None = None
+    poke_at: datetime | None = None
 
 
 def slots_used(rows, fills, unfilled, srcs) -> int:
@@ -653,6 +671,12 @@ class Engine:
                  extra_feeds: list[Callable] | None = None):
         if tp_price is None and any(p.tp_mult is not None for p in policies.values()):
             raise ValueError("tp_mult 정책을 쓰려면 tp_price(fp, close_D, mult) 호출 가능 객체가 필요")
+        for _s, _p in policies.items():
+            if _p.rest_s is not None:
+                if not _p.ioc:
+                    raise ValueError(f"{_s} rest_s 는 ioc=True 에서만")
+                if _p.rest_s <= 0:
+                    raise ValueError(f"{_s} rest_s 는 0 보다 커야 함")
         self.E, self.url = E, url
         self._io, self._clock = io, clock
         self._tag, self._stage = tag, stage
@@ -700,6 +724,11 @@ class Engine:
                 self._src_n[r["src"]] += 1
         self._day_budget = day_budget
         self._ioc_srcs = {s for s, p in self._policies.items() if p.ioc}
+        self._rest_srcs = {s for s, p in self._policies.items() if p.rest_s is not None}
+        self._rest: dict[str, _RestOrder] = {}  # 종목 → 걸어두기 주문 (최대 1개)
+        self._rest_startup: dict[str, list[tuple[str, str]]] = {}  # 재시작 미체결 취소 대기 — ticker → [(정규, 원래)]
+        self._rest_startup_done = False
+        self._rest_warn: set[str] = set()  # 돈 부족 로그 보낸 종목 (1회)
         self._ioc_last: dict[str, datetime] = {}  # 종목 → 마지막 IOC 송신 시각
         self._ioc_inflight: dict[str, int] = {}  # 종목 → 아직 조회로 확인 안 된 마지막 송신 금액(qty×limit)
         self._ioc_startup: set[str] = set()  # 재시작 때 원장에 있던 IOC 종목 — 확정 조회 전 예산 지출 금지용
@@ -758,6 +787,8 @@ class Engine:
         self.stats: dict = {"ordered": [], "filled": set(), "tp_n": 0, "tp_tickers": set(),
                             "closed": [], "slots3": False, "errors": [], "leftover": [],
                             "fatal": None}
+        if self._rest_srcs:
+            self.stats["rest"] = []
 
     @property
     def _need_fill_recheck(self) -> bool:
@@ -901,7 +932,11 @@ class Engine:
                     and not self._ioc_settled(t)):
                 self.state.set_poke()
                 break
+        if self._rest_srcs:
+            self._rest_poke(now)
         if not self._refresh(now):
+            if self._rest_srcs:
+                self._rest_cancels(now)
             if self._close_pending:
                 self._retry_pending_close(now)
             return
@@ -911,10 +946,14 @@ class Engine:
         ub_eff = dict(self.ub or {})
         for no in self._sent:
             ub_eff.setdefault(no, {"ticker": "", "oso_qty": 0})
+        for st in self._rest.values():
+            ub_eff.setdefault(st.nno, {"ticker": "", "oso_qty": 0})
         filled = slots_filled(rows, self.bf, self._shared_srcs)
         used = slots_used(rows, self.bf, ub_eff, self._shared_srcs)
         if filled >= self._max_slots and not self.slots_full:
             self._on_slots_full(rows)
+        if self._rest_srcs:
+            self._rest_cancels(now)
         if self.watching and not self._fill_recheck and (
                 used < self._max_slots or any(
                     (self.cands.get(t) or {}).get("src") in self._own_srcs
@@ -945,7 +984,8 @@ class Engine:
             self.finished_leftover = True
             self._finish_leftover()
         if (now >= self._finish_dt and not self._pending_cancel
-                and not self._fill_recheck and not self._close_pending):
+                and not self._fill_recheck and not self._close_pending
+                and not self._rest and not self._rest_startup):
             late = {(self.cands.get(t) or {}).get("src") for t in self.watching}
             late = {s for s in late if s in self._end_dt and self._end_dt[s] > self._finish_dt}
             if not late or all(now >= self._end_dt[s] for s in late):
@@ -1015,6 +1055,8 @@ class Engine:
                 self.finished_leftover = False  # 잔량 보고 갱신 — 같은 바퀴 끝에서 _finish_leftover 재실행
         self._fresh = True
         self._last_fresh_at = now
+        if self._rest_srcs:
+            self._rest_after_refresh(now)
         for t in [t for t in self._ioc_inflight if self._ioc_settled(t)]:
             del self._ioc_inflight[t]
         if self._ioc_srcs:
@@ -1034,8 +1076,49 @@ class Engine:
         self._prune_sent(now)
         return True
 
+    def _rest_after_refresh(self, now: datetime) -> None:
+        """신선한 조회 뒤 걸어두기 처리 — 재시작 미체결 수집·끝난 주문 정리."""
+        if not self._rest_startup_done:
+            self._rest_startup_done = True
+            for r in self._io.day_rows() or []:
+                if r.get("src") not in self._rest_srcs or not r.get("ord1"):
+                    continue
+                t = r.get("ticker")
+                if not t or t in self._rest:
+                    continue
+                for o in ords(r, "ord1"):
+                    nno = normalize_order_no(o)
+                    if nno in (self.ub or {}):
+                        self._rest_startup.setdefault(t, []).append((nno, o))
+        else:
+            for t, lst in list(self._rest_startup.items()):
+                for nno, orig in list(lst):
+                    if nno not in (self.ub or {}):
+                        lst.remove((nno, orig))
+                if not lst:
+                    self._rest_startup.pop(t, None)
+        for t, st in list(self._rest.items()):
+            tot = ((self.bf or {}).get(st.nno) or {}).get("qty") or 0
+            if st.immediate is None and now >= st.sent_at + timedelta(seconds=IOC_SETTLE_S):
+                st.immediate = tot
+            base = st.cancel_at if st.cancel_at is not None else st.failed_at
+            if tot >= st.qty or (base is not None
+                                 and now >= base + timedelta(seconds=IOC_SETTLE_S)
+                                 and st.nno not in (self.ub or {})):
+                imm = st.immediate if st.immediate is not None else tot
+                rq = max(0, tot - imm)
+                miss = max(0, st.qty - tot)
+                print(f"{self._tag} {t} 걸어두기 끝: 주문 {st.qty}주 · 바로 {imm}주 · 걸어서 {rq}주 · 못 산 {miss}주", flush=True)
+                self.stats["rest"].append({"ticker": t, "qty": st.qty, "now": imm, "rest": rq, "miss": miss})
+                del self._rest[t]
+                self._forget_sent(st.nno)
+
     def _ioc_settled(self, t: str) -> bool:
         """IOC 확정 여부 — 송신 IOC_SETTLE_S 뒤 조회가 있어야 확정 (체결 반영 지연 대비)."""
+        if t in self._rest:
+            return False
+        if self._rest_startup.get(t):
+            return False
         last = self._ioc_last.get(t)
         return (self._last_fresh_at is not None and last is not None
                 and self._last_fresh_at >= last + timedelta(seconds=IOC_SETTLE_S))
@@ -1045,8 +1128,11 @@ class Engine:
         반영했으니 ub/bf로 세고 뺌. 넣은 지 일정 시간이 지나도 ub·bf 어디에도 없으면
         거부·취소된 주문으로 보고 뺌 (자리를 영원히 막지 않게)."""
         ub, bf = self.ub or {}, self.bf or {}
+        rest_nos = {st.nno for st in self._rest.values()}
         for no, ts in list(self._sent.items()):
             info = self._sent_info.get(no)
+            if no in rest_nos:
+                continue  # 걸어두기 — 끝날 때까지 자리 유지
             if (info is not None and self._last_fresh_at is not None
                     and info[1] in self._ioc_srcs
                     and self._last_fresh_at >= ts + timedelta(seconds=IOC_SETTLE_S)):
@@ -1129,6 +1215,12 @@ class Engine:
         원장 행이 있으면 ord1 합산 체결 기준, 행이 없으면 취소된 번호 하나 기준."""
         nno = normalize_order_no(no)
         self._forget_sent(nno)
+        st = self._rest.get(t)
+        if st is not None and st.nno == nno:
+            if st.cancel_at is None:
+                st.cancel_at = self._clock.now()
+            if self.ub is not None:
+                self.ub.pop(nno, None)
         for r in self._io.day_rows() or []:
             if r.get("ticker") == t:
                 if buy_fill(r, self.bf)[0] == 0:
@@ -1203,6 +1295,89 @@ class Engine:
                     self.bf = bf_fresh
                     self._buy_cancel_ok(orig, t)
 
+    def _rest_note_budget(self, t: str, want: int, q: int) -> None:
+        """돈 부족 1회 알림 — 재시작 확정 대기 탓이면 찍지 않는다."""
+        if not self._rest_srcs or self._day_budget is None or self._ioc_startup:
+            return
+        if q < want and t not in self._rest_warn:
+            self._rest_warn.add(t)
+            print(f"{self._tag} {t} 돈 부족: 원하던 {want}주 → {q}주", flush=True)
+
+    def _rest_poke(self, now: datetime) -> None:
+        """걸어두기 확정 조회 앞당김 — 바로 체결 읽기·취소 뒤 판단·재시작 확정."""
+        for t, st in list(self._rest.items()):
+            if st.cancel_at is None:
+                if st.immediate is not None:
+                    continue
+                base = st.sent_at
+                if now >= base + timedelta(seconds=IOC_SETTLE_S) and (
+                        self._last_fresh_at is None or self._last_fresh_at < base + timedelta(seconds=IOC_SETTLE_S)):
+                    self.state.set_poke()
+                    return
+            else:
+                base = st.cancel_at
+                if now >= base + timedelta(seconds=IOC_SETTLE_S) and (
+                        self._last_fresh_at is None or self._last_fresh_at < base + timedelta(seconds=IOC_SETTLE_S)):
+                    if st.poke_at is None or (now - st.poke_at).total_seconds() >= 2:
+                        st.poke_at = now
+                        self.state.set_poke()
+                        return
+        for t in list(self._ioc_startup):
+            if t in self._rest or self._rest_startup.get(t):
+                continue
+            if (self.cands.get(t) or {}).get("src") not in self._rest_srcs:
+                continue
+            last = self._ioc_last.get(t)
+            if (last is not None and now >= last + timedelta(seconds=IOC_SETTLE_S)
+                    and not self._ioc_settled(t)):
+                self.state.set_poke()
+                return
+
+    def _rest_cancels(self, now: datetime) -> None:
+        """걸어두기 취소 — 재시작 미체결·산 지 rest_s 지난 주문. 조회 실패 바퀴에도 돈다."""
+        for t, lst in list(self._rest_startup.items()):
+            for nno, orig in list(lst):
+                if nno in self._pending_cancel:
+                    continue
+                if self.ub is not None and nno not in self.ub:
+                    lst.remove((nno, orig))
+                    continue
+                if chase_engine.cancel_confirmed(self._api, orig, t, side="buy"):
+                    lst.remove((nno, orig))
+                    self._buy_cancel_ok(orig, t)
+                    self._ioc_last[t] = self._clock.now()
+                    if self.ub is not None:
+                        self.ub.pop(nno, None)
+                else:
+                    self._buy_cancel_fail(orig, t)
+            if not lst:
+                self._rest_startup.pop(t, None)
+        if not self._rest:
+            return
+        skip = {s for s, dt in self._cancel_dt.items() if now >= dt and s not in self._cancelled}
+        skip |= {s for s in self._close_dt if now >= self._close_dt[s] and s not in self._closed_srcs}
+        for t, st in list(self._rest.items()):
+            if st.cancel_at is not None or st.nno in self._pending_cancel:
+                continue
+            if st.src in skip:
+                continue
+            rs = self._policies[st.src].rest_s
+            if rs is None or now < st.sent_at + timedelta(seconds=rs):
+                continue
+            if st.last_try is not None and (now - st.last_try).total_seconds() < 1:
+                continue
+            fq = ((self.bf or {}).get(st.nno) or {}).get("qty") or 0
+            if fq >= st.qty:
+                continue
+            if chase_engine.cancel_confirmed(self._api, st.orig, t, side="buy"):
+                self._buy_cancel_ok(st.orig, t)
+            else:
+                st.last_try = self._clock.now()
+                if st.failed_at is None:
+                    st.failed_at = st.last_try
+                    self.stats["errors"].append(f"{t} 매수 취소 미확인 — 다음 바퀴 재시도")
+                self.state.set_poke()
+
     def _on_slots_full(self, rows: list[dict]) -> None:
         """체결 자리 가득 참 (한 번만): 감시 중단 + cancel_on_full src 미체결 매수 취소.
         own_slots src 종목은 감시에 남기고 그 src 미체결 매수는 취소하지 않는다."""
@@ -1239,6 +1414,9 @@ class Engine:
             elif r.get("st1") in ("submitted", "partial", "filled") and r.get("q1") and r.get("e1"):
                 spent += r["q1"] * r["e1"]
         spent += sum(self._ioc_inflight.values())
+        for st in self._rest.values():
+            fq = ((self.bf or {}).get(st.nno) or {}).get("qty") or 0
+            spent += max(0, st.qty - fq) * st.limit
         return min(want, int(max(0, self._day_budget - spent) // c["limit"]))
 
     def _cap_order_qty(self, c: dict, q: int) -> int:
@@ -1273,6 +1451,18 @@ class Engine:
         else:
             self.watching.add(t)
         return True
+
+    def _record_ioc_send(self, t: str, src: str, order_no: str, qty: int,
+                         limit: int, sent_at: datetime, is_rest: bool) -> None:
+        """IOC 송신 기록 — 걸어두기면 주문 상태, 아니면 미확인 금액."""
+        nno = normalize_order_no(order_no)
+        self._sent[nno] = sent_at
+        self._sent_info[nno] = (t, src, order_no)
+        self._ioc_last[t] = sent_at
+        if is_rest:
+            self._rest[t] = _RestOrder(nno, order_no, src, qty, limit, sent_at)
+        else:
+            self._ioc_inflight[t] = qty * limit
 
     def _try_buys(self, now: datetime, used: int) -> None:
         """닿으면 매수. priority 순, 공용 src 는 used + 이번 바퀴 성공분 < max_slots 일 때만.
@@ -1319,22 +1509,20 @@ class Engine:
                 if now + (self._clock.now() - t0) >= self._buy_end_dt[src]:
                     continue
                 q = self._budget_qty(c, c["qty"])
+                self._rest_note_budget(t, c["qty"], q)
                 q = self._cap_order_qty(c, q)
                 if q <= 0:
                     continue
                 print(f"{self._tag} {t} 닿음 {last:,} ≤ {c['limit']:,} ({srcs.get(t, "키움")})", flush=True)
-                res = self._io.buy(t, q, c["limit"], ioc=True)
+                is_rest = pol.rest_s is not None
+                res = self._io.buy(t, q, c["limit"]) if is_rest else self._io.buy(t, q, c["limit"], ioc=True)
                 if res.get("status") in ("submitted", "dry_run") and res.get("order_no"):
                     self.stats["ordered"].append(t)
                     if not own:
                         k += 1
                     self._src_n[src] += 1
-                    _no = normalize_order_no(res["order_no"])
-                    _sent_at = self._clock.now()
-                    self._sent[_no] = _sent_at
-                    self._sent_info[_no] = (t, src, res["order_no"])
-                    self._ioc_last[t] = _sent_at
-                    self._ioc_inflight[t] = q * c["limit"]
+                    self._record_ioc_send(t, src, res["order_no"], q, c["limit"],
+                                          self._clock.now(), is_rest)
                     if pol.make_row is not None:
                         row = pol.make_row(c, res["order_no"], res["status"])
                     else:
@@ -1363,22 +1551,20 @@ class Engine:
                 if not own and used + k >= self._max_slots and fq0 == 0:
                     continue  # 체결 0 은 자리 안 잡고 있음 — 자리 꽉 차면 건너뜀
                 q = self._budget_qty(c, want)
+                self._rest_note_budget(t, want, q)
                 q = self._cap_order_qty(c, q)
                 if q <= 0:
                     continue
                 if now + (self._clock.now() - t0) >= self._buy_end_dt[src]:
                     self.watching.discard(t)
                     continue
-                res = self._io.buy(t, q, c["limit"], ioc=True)
+                is_rest = pol.rest_s is not None
+                res = self._io.buy(t, q, c["limit"]) if is_rest else self._io.buy(t, q, c["limit"], ioc=True)
                 if res.get("status") in ("submitted", "dry_run") and res.get("order_no"):
                     if fq0 == 0 and not own:
                         k += 1  # 체결 0 재송신도 이번 바퀴 자리 차지 (부분 체결은 이미 자리 있음)
-                    _no = normalize_order_no(res["order_no"])
-                    _sent_at = self._clock.now()
-                    self._sent[_no] = _sent_at
-                    self._sent_info[_no] = (t, src, res["order_no"])
-                    self._ioc_last[t] = _sent_at
-                    self._ioc_inflight[t] = q * c["limit"]
+                    self._record_ioc_send(t, src, res["order_no"], q, c["limit"],
+                                          self._clock.now(), is_rest)
                     self._io.update(t, ord1=",".join(ords(row, "ord1") + [res["order_no"]]))
                 else:
                     self._buy_failed(t, res)
@@ -1404,6 +1590,7 @@ class Engine:
                 # pre_buy 사이 마감 지남 — 마감 지난 것과 같은 처리 (감시 끝·주문 없음)
                 continue
             q = self._budget_qty(c, c["qty"])
+            self._rest_note_budget(t, c["qty"], q)
             q = self._cap_order_qty(c, q)
             if q <= 0:
                 print(f"{self._tag} {t} 하루 총액 남은 금액 부족 — 안 삼", flush=True)
