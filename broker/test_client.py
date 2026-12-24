@@ -288,6 +288,19 @@ class TestAuthRetry(_Base):
                 client.request("kt10000", "/ep", {})
         self.assertEqual(calls["n"], 2)  # 최초1 + 재시도1
 
+    def test_ust20000_persistent_8004_raises_after_one_retry(self):
+        calls = {"n": 0}
+
+        def post(*a, **k):
+            calls["n"] += 1
+            return FakeResp(200, {"return_code": 3, "return_msg": "인증에 실패했습니다[8004]"})
+
+        with patch.object(client, "_MIN_INTERVAL", 0), \
+             patch.object(client.httpx, "post", side_effect=post):
+            with self.assertRaises(KiwoomError):
+                client.request("ust20000", "/ep", {})
+        self.assertEqual(calls["n"], 2)  # 최초1 + 재시도1
+
 
 if __name__ == "__main__":
     unittest.main()
