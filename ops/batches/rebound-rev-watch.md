@@ -21,9 +21,8 @@ must not be copied into this repository.
 
 - Live orders. Add `--dry-run` in the runner to stop live orders, or set
   `enabled` to `false` in the private config (stops the whole rebound strategy).
-- Do not rerun the worker to "retry". The per-day marker file is created the
-  moment watching starts, so a rerun is allowed only if the worker died before
-  that (no duplicate orders).
+- Do not rerun the worker to "retry". A second run on the same day is refused
+  by a per-day marker file on purpose (no duplicate orders).
 - Do not run tests or dry-runs of the rebound batches on a trading morning.
 - Do not modify `rebound_positions` manually.
 

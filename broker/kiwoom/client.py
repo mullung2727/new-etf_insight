@@ -120,7 +120,8 @@ def request(
             continue
 
         # 인증 거부는 주문 접수 전 단계의 거부 → ka·kt 모든 TR에서 재시도.
-        if resp.status_code == 200 and auth_attempt < _AUTH_RETRIES:
+        max_auth = 1 if api_id.startswith("kt1") else _AUTH_RETRIES  # 주문 TR은 1회로 제한 — 호출자가 15초 뒤 포기한 다음 늦게 주문되는 일을 줄이려고
+        if resp.status_code == 200 and auth_attempt < max_auth:
             auth_body = resp.json()
             auth_code = auth_body.get("return_code")
             auth_msg = auth_body.get("return_msg", "")
@@ -129,7 +130,7 @@ def request(
                 auth_delay = _AUTH_DELAY * (auth_attempt + 1)
                 logger.warning(
                     "%s auth rejected (return_code=3) — retry %d/%d in %.2fs",
-                    api_id, auth_attempt + 1, _AUTH_RETRIES, auth_delay,
+                    api_id, auth_attempt + 1, max_auth, auth_delay,
                 )
                 time.sleep(auth_delay)
                 headers["authorization"] = f"Bearer {get_token()}"
