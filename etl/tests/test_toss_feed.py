@@ -406,14 +406,91 @@ class TossFeedTest(unittest.TestCase):
         d = json.loads(self._tokfile.read_text(encoding="utf-8"))
         self.assertAlmostEqual(d["expires_at"], time.time() + 86400, delta=60)
 
-    def test_token_stale_lock_removed(self):
-        lp = self._tokfile.parent / "toss_token.json.lock"
-        lp.write_text("x", encoding="utf-8")
-        old = time.time() - 40
-        os.utime(str(lp), (old, old))
-        with patch.object(toss_feed.requests, "post", return_value=FakeResp("T1")):
+    def test_lock_waits_while_held(self):
+        lp = toss_feed._lock_for(self._tokfile)
+        out = []
+        def hold():
+            with toss_feed._locked(lp):
+                time.sleep(0.3)
+        t1 = threading.Thread(target=hold, daemon=True)
+        t1.start()
+        time.sleep(0.1)
+        with toss_feed._locked(lp):
+            out.append(1)
+        t1.join(timeout=5)
+        self.assertEqual(out, [1])
+
+    def test_lock_timeout(self):
+        lp = toss_feed._lock_for(self._tokfile)
+        with toss_feed._locked(lp):
+            with self.assertRaises(TimeoutError):
+                with toss_feed._locked(lp, timeout=0.2):
+                    pass
+
+    def test_refresh_broken_file_failed_mem_issues(self):
+        self._tokfile.write_text("xxx", encoding="utf-8")
+        toss_feed._MEM[0], toss_feed._MEM[1] = "OLD", time.time() + 86400
+        toss_feed._LAST[0] = 0.0
+        with patch.object(toss_feed.requests, "post", return_value=FakeResp("TN")) as m:
+            self.assertEqual(toss_feed._token_refresh("id", "sec", "OLD"), "TN")
+        self.assertEqual(m.call_count, 1)
+
+    def test_write_retry_issues_once(self):
+        real, n = os.replace, [0]
+        def fake(a, b):
+            n[0] += 1
+            if n[0] < 2:
+                raise OSError("x")
+            return real(a, b)
+        with patch.object(toss_feed.os, "replace", side_effect=fake), \
+                patch.object(toss_feed.requests, "post", return_value=FakeResp("T1")) as m:
             self.assertEqual(toss_feed._token_get("id", "sec"), "T1")
-        self.assertFalse(lp.exists())
+        self.assertEqual((m.call_count, n[0]), (1, 2))
+
+    def test_refresh_fail_continues(self):
+        self._seed("T0")
+        stop = threading.Event()
+        state = FakeState()
+        err = json.dumps({"type": "error", "error": {"code": "auth-revoked"}})
+        conns = []
+        def fake_connect(url, additional_headers=None, open_timeout=None):
+            conns.append(1)
+            if len(conns) == 1:
+                return FakeWS(threading.Event(), [err])
+            return FakeWS(stop, [_msg()])
+        with patch.dict(os.environ, KEYS), \
+                patch.object(toss_feed.requests, "post", return_value=FakeResp("T1")), \
+                patch.object(toss_feed, "_token_refresh", side_effect=RuntimeError("x")), \
+                patch.object(toss_feed, "websockets", SimpleNamespace(connect=fake_connect)), \
+                patch.object(toss_feed, "asyncio", FakeSleepAsyncio()), \
+                patch("builtins.print"):
+            th = threading.Thread(target=toss_feed.run, args=(state, stop, _clock()),
+                                  kwargs={"codes": ["005930"]}, daemon=True)
+            th.start()
+            self._wait(lambda: len(state.calls) >= 1)
+            stop.set()
+            th.join(timeout=10)
+        self.assertFalse(th.is_alive())
+        self.assertGreaterEqual(len(conns), 2)
+        self.assertIn((0, False), state.alt_calls)
+
+    def test_poll_empty_is_failure(self):
+        FakeSession.default = FakePriceResp(200, {"result": []})
+        stop = threading.Event()
+        state = FakeState()
+        with patch.dict(os.environ, KEYS), \
+                patch.object(toss_feed.requests, "post", return_value=FakeResp("T1")), \
+                patch.object(toss_feed.requests, "Session", FakeSession), \
+                patch("builtins.print"):
+            th = self._poll(state, stop, ["005930"])
+            th.start()
+            self._wait(lambda: len(FakeSession.calls) >= 2)
+            stop.set()
+            th.join(timeout=5)
+        self.assertFalse(th.is_alive())
+        self.assertEqual(state.calls, [])
+        self.assertIn((("poll", 0), False), state.alt_calls)
+        self.assertNotIn((("poll", 0), True), state.alt_calls)
 
     def _poll(self, state, stop, codes, interval=0.05):
         return threading.Thread(target=toss_feed.poll, args=(state, stop, _clock()),
