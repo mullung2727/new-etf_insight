@@ -89,6 +89,7 @@ class SrcPolicy:
         # 메시지는 로그로 찍고, 오류면 stats errors 에도 넣는다
     make_row: Callable[[dict, str, str], dict] | None = None   # (cand, order_no, status) → 원장 행. None 이면 기본 행
     ioc: bool = False  # True 면 닿을 때마다 남은 수량을 IOC 로 (broker order_type "ioc"). 원장 ord1 은 쉼표 목록
+    own_slots: bool = False  # True 면 공용 자리(max_slots) 계산에서 빠지고 자기 max_orders 로만 제한
 
 
 def slots_used(rows, fills, unfilled, srcs) -> int:
@@ -636,7 +637,8 @@ class Engine:
     """감시·주문·청산 본체. 시각은 clock, broker·원장은 io 로 주입 (테스트는 가짜로).
 
     cands: dict 목록. 키 ticker·name·src·limit·qty·close_D·open·amt + 전략이 붙인 아무 키.
-      src 는 policies 키여야 한다.
+      src 는 policies 키여야 한다. 선택 키 fallback(dict: 바꿀 키들) — 첫 매수 시도에서
+      pre_buy False·max_orders 상한이면 후보를 바꿔 계속 감시 (같은 바퀴엔 안 삼).
     run() 이 구독→루프→정리→요약, step(now) 이 한 바퀴 (매수·체결·자리·익절·정리).
     """
 
@@ -659,6 +661,8 @@ class Engine:
         self.slot, self.ncand = slot, ncand
         self._policies = dict(policies)
         self._srcs = tuple(self._policies)
+        self._own_srcs = {s for s, p in self._policies.items() if p.own_slots}
+        self._shared_srcs = tuple(s for s in self._policies if s not in self._own_srcs)
         self._max_slots = max_slots
         self._tp = tp_price
         self._api = CloseApi(io, E)
@@ -668,6 +672,11 @@ class Engine:
                          key=str)
         if unknown:
             raise ValueError(f"policies 에 없는 src: {unknown}")
+        for _t, _c in self.cands.items():
+            _fb = _c.get("fallback")
+            if (isinstance(_fb, dict) and _fb.get("src") is not None
+                    and _fb["src"] not in self._policies):
+                raise ValueError(f"fallback src 미상: {_t} → {_fb['src']}")
         self.watching = set(self.cands)
         self._sent: dict[str, datetime] = {}  # 낸 매수 ord1(정규화) → 낸 시각. ub 갱신 사이 자리 셈·취소용
         self._sent_info: dict[str, tuple[str, str, str]] = {}  # 낸 매수 ord1(정규화) → (ticker, src, 원래 broker 주문번호)
@@ -859,7 +868,12 @@ class Engine:
                     print(f"{self._tag} {t} 늦은 후보 src 미상({src}) — 무시", flush=True)
                     continue
                 self.cands[t] = c
-                if now < self._buy_end_dt[src] and src not in self._closed_srcs:
+                _fb = c.get("fallback")
+                if (isinstance(_fb, dict) and _fb.get("src") is not None
+                        and _fb["src"] not in self._policies):
+                    raise ValueError(f"fallback src 미상: {t} → {_fb['src']}")
+                if (now < self._buy_end_dt[src] and src not in self._closed_srcs
+                        and (not self.slots_full or src in self._own_srcs)):
                     self.watching.add(t)
         for t in list(self._ioc_inflight):  # 확정 전 inflight 2초 지남 → poke 로 확정 조회 앞당김
             last = self._ioc_last.get(t)
@@ -877,11 +891,14 @@ class Engine:
         ub_eff = dict(self.ub or {})
         for no in self._sent:
             ub_eff.setdefault(no, {"ticker": "", "oso_qty": 0})
-        filled = slots_filled(rows, self.bf, self._srcs)
-        used = slots_used(rows, self.bf, ub_eff, self._srcs)
+        filled = slots_filled(rows, self.bf, self._shared_srcs)
+        used = slots_used(rows, self.bf, ub_eff, self._shared_srcs)
         if filled >= self._max_slots and not self.slots_full:
             self._on_slots_full(rows)
-        if self.watching and used < self._max_slots and not self._fill_recheck:
+        if self.watching and not self._fill_recheck and (
+                used < self._max_slots or any(
+                    (self.cands.get(t) or {}).get("src") in self._own_srcs
+                    for t in self.watching)):
             self._try_buys(now, used)  # 체결 재확인 끝날 때까지 새 매수 금지
         for src in sorted(s for s, dt in self._cancel_dt.items()
                           if now >= dt and s not in self._cancelled):
@@ -1167,12 +1184,18 @@ class Engine:
                     self._buy_cancel_ok(orig, t)
 
     def _on_slots_full(self, rows: list[dict]) -> None:
-        """체결 자리 가득 참 (한 번만): 감시 중단 + cancel_on_full src 미체결 매수 취소."""
+        """체결 자리 가득 참 (한 번만): 감시 중단 + cancel_on_full src 미체결 매수 취소.
+        own_slots src 종목은 감시에 남기고 그 src 미체결 매수는 취소하지 않는다."""
         self.slots_full = True
         self.stats["slots3"] = True
-        self.watching.clear()
+        if self._own_srcs:
+            self.watching = {t for t in self.watching
+                             if (self.cands.get(t) or {}).get("src") in self._own_srcs}
+        else:
+            self.watching.clear()
         print(f"{self._tag} 자리 {self._max_slots} 도달 — 감시 중단·미체결 매수 취소", flush=True)
-        full_srcs = {s for s, p in self._policies.items() if p.cancel_on_full}
+        full_srcs = {s for s, p in self._policies.items()
+                     if p.cancel_on_full and s not in self._own_srcs}
         self._cancel_buys(full_srcs, rows, f"자리{self._max_slots} 취소")
 
     def _budget_qty(self, c: dict, want: int) -> int:
@@ -1215,9 +1238,26 @@ class Engine:
                                   f"{t} 주문 상한으로 줄임", body=body))
         return min(q, cap_q)
 
+    def _apply_fallback(self, t: str, c: dict) -> bool:
+        """첫 매수 시도 실패(pre_buy False·max_orders 상한) 때 후보 교체.
+        fallback 있으면 {**c, **fallback}(fallback 키 제거)로 바꾸고 True.
+        slots_full 뒤 공용 src 전환이면 감시에서 뺌."""
+        fb = c.get("fallback")
+        if not isinstance(fb, dict) or not fb:
+            return False
+        new = {**c, **fb}
+        new.pop("fallback", None)
+        self.cands[t] = new
+        if self.slots_full and new.get("src") not in self._own_srcs:
+            self.watching.discard(t)
+        else:
+            self.watching.add(t)
+        return True
+
     def _try_buys(self, now: datetime, used: int) -> None:
-        """닿으면 매수. priority 순, used + 이번 바퀴 성공분 < max_slots 일 때만.
-        매수 마감(min(end, cancel_unfilled_at, close_at)) 지난 src·닿은 종목은 감시에서 뺌
+        """닿으면 매수. priority 순, 공용 src 는 used + 이번 바퀴 성공분 < max_slots 일 때만.
+        own_slots src 는 공용 자리와 무관하게 자기 max_orders 로만 제한. 매수 마감
+        (min(end, cancel_unfilled_at, close_at)) 지난 src·닿은 종목은 감시에서 뺌
         (자리·상한에 막힌 것만 유지). IOC 정책은 닿을 때마다 남은 수량을 IOC 로 반복 송신."""
         px = self.state.snapshot_px()
         srcs = self.state.snapshot_src()
@@ -1229,6 +1269,7 @@ class Engine:
             c = self.cands[t]
             src = c.get("src")
             pol = self._policies[src]
+            own = pol.own_slots
             if now < self._start_dt[src]:
                 continue
             if now >= self._buy_end_dt[src]:
@@ -1239,9 +1280,10 @@ class Engine:
                 continue
             if pol.ioc and t not in self._ioc_last:
                 # IOC 첫 송신: 기존 순서 그대로, 감시만 유지 (discard 안 함)
-                if used + k >= self._max_slots:
+                if not own and used + k >= self._max_slots:
                     continue
                 if pol.max_orders is not None and self._src_n[src] >= pol.max_orders:
+                    self._apply_fallback(t, c)
                     continue
                 if pol.pre_buy is not None:
                     ok, msg, is_err = pol.pre_buy(c, now)
@@ -1251,7 +1293,8 @@ class Engine:
                                 self._err(msg)
                             else:
                                 print(f"{self._tag} {msg}", flush=True)
-                        self.watching.discard(t)
+                        if not self._apply_fallback(t, c):
+                            self.watching.discard(t)
                         continue
                 if now + (self._clock.now() - t0) >= self._buy_end_dt[src]:
                     continue
@@ -1263,7 +1306,8 @@ class Engine:
                 res = self._io.buy(t, q, c["limit"], ioc=True)
                 if res.get("status") in ("submitted", "dry_run") and res.get("order_no"):
                     self.stats["ordered"].append(t)
-                    k += 1
+                    if not own:
+                        k += 1
                     self._src_n[src] += 1
                     _no = normalize_order_no(res["order_no"])
                     _sent_at = self._clock.now()
@@ -1296,7 +1340,7 @@ class Engine:
                 if want <= 0:
                     self.watching.discard(t)
                     continue
-                if used + k >= self._max_slots and fq0 == 0:
+                if not own and used + k >= self._max_slots and fq0 == 0:
                     continue  # 체결 0 은 자리 안 잡고 있음 — 자리 꽉 차면 건너뜀
                 q = self._budget_qty(c, want)
                 q = self._cap_order_qty(c, q)
@@ -1307,7 +1351,7 @@ class Engine:
                     continue
                 res = self._io.buy(t, q, c["limit"], ioc=True)
                 if res.get("status") in ("submitted", "dry_run") and res.get("order_no"):
-                    if fq0 == 0:
+                    if fq0 == 0 and not own:
                         k += 1  # 체결 0 재송신도 이번 바퀴 자리 차지 (부분 체결은 이미 자리 있음)
                     _no = normalize_order_no(res["order_no"])
                     _sent_at = self._clock.now()
@@ -1320,9 +1364,10 @@ class Engine:
                     self._buy_failed(t, res)
                     self._ioc_last[t] = self._clock.now()
                 continue
-            if used + k >= self._max_slots:
+            if not own and used + k >= self._max_slots:
                 continue
             if pol.max_orders is not None and self._src_n[src] >= pol.max_orders:
+                self._apply_fallback(t, c)
                 continue
             self.watching.discard(t)
             if pol.pre_buy is not None:
@@ -1333,6 +1378,7 @@ class Engine:
                             self._err(msg)
                         else:
                             print(f"{self._tag} {msg}", flush=True)
+                    self._apply_fallback(t, c)  # 성공하면 감시 복귀 (위에서 뺀 것)
                     continue
             if now + (self._clock.now() - t0) >= self._buy_end_dt[src]:
                 # pre_buy 사이 마감 지남 — 마감 지난 것과 같은 처리 (감시 끝·주문 없음)
@@ -1346,7 +1392,8 @@ class Engine:
             res = self._io.buy(t, q, c["limit"])
             if res.get("status") in ("submitted", "dry_run") and res.get("order_no"):
                 self.stats["ordered"].append(t)
-                k += 1
+                if not own:
+                    k += 1
                 self._src_n[src] += 1
                 _no = normalize_order_no(res["order_no"])
                 self._sent[_no] = now

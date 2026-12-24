@@ -2682,5 +2682,204 @@ class PublishTest(unittest.TestCase):
             self.assertEqual(st.snapshot_px(), {"1": newest})
 
 
+class OwnSlotsTest(unittest.TestCase):
+    def test_shared_full_own_buys(self):
+        io = FakeIO(rows=[_row("999999", ord1="X1")],
+                    bf={"X1": {"qty": 5, "price": 4900}})
+        policies = {"A": _pol(), "O": _pol(own_slots=True)}
+        eng = we.Engine(E, URL, [_cand("111111", "A"), _cand("222222", "O")],
+                        policies, io, FakeClock(_at(13, 5)),
+                        max_slots=1, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        eng.state.update_px("222222", 5000)
+        eng.step(_at(13, 5))
+        self.assertTrue(eng.slots_full)
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "222222", 10, 5000)])  # 공용 꽉 참, own 만 매수
+        self.assertNotIn("111111", eng.watching)
+
+    def test_own_fill_not_counted(self):
+        io = FakeIO(rows=[_row("888888", src="O", ord1="O1")],
+                    bf={"O1": {"qty": 5, "price": 4900}})
+        policies = {"A": _pol(), "O": _pol(own_slots=True)}
+        eng = we.Engine(E, URL, [_cand("111111", "A")],
+                        policies, io, FakeClock(_at(13, 5)),
+                        max_slots=1, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        eng.step(_at(13, 5))
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 5000)])  # own 체결 있어도 공용 자리 빔
+        self.assertFalse(eng.slots_full)
+
+    def test_own_max_orders_only(self):
+        io = FakeIO()
+        policies = {"O": _pol(own_slots=True, max_orders=2)}
+        cands = [_cand(f"11111{i}", "O") for i in range(1, 4)]
+        eng = we.Engine(E, URL, cands, policies, io, FakeClock(_at(13, 5)),
+                        max_slots=1, finish_at="13:50:00", tp_price=_tp)
+        for c in cands:
+            eng.state.update_px(c["ticker"], 5000)
+        eng.step(_at(13, 5))
+        buys = [c for c in io.calls if c[0] == "buy"]
+        self.assertEqual(len(buys), 2)  # 공용 1자리 무시, 자기 상한 2만 지킴
+        self.assertEqual(eng._src_n["O"], 2)
+        rest = [c["ticker"] for c in cands if c["ticker"] not in {b[1] for b in buys}]
+        self.assertEqual(len(rest), 1)
+        self.assertIn(rest[0], eng.watching)
+        self.assertFalse(eng.slots_full)
+
+    def test_day_budget_shared(self):
+        io = FakeIO(rows=[_row("999999", src="A")])  # q1 10 × e1 5000 = 50,000 씀
+        policies = {"A": _pol(), "O": _pol(own_slots=True)}
+        eng = we.Engine(E, URL, [_cand("222222", "O", limit=5000, qty=10)],
+                        policies, io, FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        day_budget=60_000)
+        eng.state.update_px("222222", 5000)
+        eng.step(_at(13, 5))
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "222222", 2, 5000)])  # 남은 10,000원만큼만
+        self.assertEqual(io.day_rows()[1]["q1"], 2)
+        self.assertEqual(eng.cands["222222"]["qty"], 10)  # 원본 그대로
+
+    def test_slots_full_keeps_own_watching_and_skips_own_cancel(self):
+        io = FakeIO(rows=[_row("999999", src="A", ord1="X1"),
+                          _row("555555", src="A", ord1="U1", q1=10),
+                          _row("777777", src="O", ord1="U9", q1=10)],
+                    bf={"X1": {"qty": 5, "price": 4900}},
+                    ub={"U1": {"ticker": "555555", "oso_qty": 10},
+                        "U9": {"ticker": "777777", "oso_qty": 10}})
+        policies = {"A": _pol(cancel_on_full=True),
+                    "O": _pol(own_slots=True, cancel_on_full=True)}
+        eng = we.Engine(E, URL, [_cand("222222", "O")],
+                        policies, io, FakeClock(_at(13, 5)),
+                        max_slots=1, finish_at="13:50:00", tp_price=_tp)
+        eng.step(_at(13, 5))
+        self.assertTrue(eng.slots_full)
+        self.assertIn("222222", eng.watching)  # own 감시 유지
+        self.assertEqual([c for c in io.calls if c[0] == "buy"], [])
+        cancels = [c for c in io.calls if c[0] == "cancel"]
+        self.assertEqual(cancels, [("cancel", "U1", "555555")])  # 공용만 취소
+        by_t = {r["ticker"]: r for r in io.day_rows()}
+        self.assertEqual(by_t["555555"]["st1"], "cancelled")
+        self.assertEqual(by_t["777777"]["st1"], "submitted")  # own 손대지 않음
+
+
+class FallbackTest(unittest.TestCase):
+    def test_pre_buy_false_switches_then_buys(self):
+        io = FakeIO()
+        policies = {"A": _pol(pre_buy=lambda c, now: (False, "no", False)),
+                    "B": _pol()}
+        c = _cand("111111", "A", limit=5000, qty=10,
+                  fallback={"src": "B", "limit": 4000, "qty": 10})
+        eng = we.Engine(E, URL, [c], policies, io, FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 4000)  # 새 지정가에도 닿아 있음
+        eng.step(_at(13, 5))
+        self.assertEqual([c for c in io.calls if c[0] == "buy"], [])  # 같은 바퀴엔 안 삼
+        self.assertIn("111111", eng.watching)
+        self.assertEqual(eng.cands["111111"]["src"], "B")
+        self.assertEqual(eng.cands["111111"]["limit"], 4000)
+        self.assertEqual(eng.cands["111111"]["qty"], 10)
+        self.assertNotIn("fallback", eng.cands["111111"])
+        eng.step(_at(13, 5, 31))
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 4000)])
+        rows = {r["ticker"]: r for r in io.day_rows()}
+        self.assertEqual(rows["111111"]["src"], "B")
+
+    def test_max_orders_full_switches_touched_only(self):
+        io = FakeIO(rows=[_row("999999", src="A", ord1="X1"),
+                          _row("888888", src="A", ord1="X2")])
+        policies = {"A": _pol(max_orders=2), "B": _pol()}
+        cands = [_cand("111111", "A", limit=5000, qty=10,
+                       fallback={"src": "B", "limit": 4000, "qty": 10}),
+                 _cand("222222", "A", limit=5000, qty=10,
+                       fallback={"src": "B", "limit": 4000, "qty": 10})]
+        eng = we.Engine(E, URL, cands, policies, io, FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)  # 얘만 닿음
+        eng.step(_at(13, 5))
+        self.assertEqual([c for c in io.calls if c[0] == "buy"], [])
+        self.assertEqual(eng.cands["111111"]["src"], "B")  # 닿은 건 전환
+        self.assertIn("111111", eng.watching)
+        self.assertEqual(eng.cands["222222"]["src"], "A")  # 안 닿은 건 그대로
+        self.assertIn("fallback", eng.cands["222222"])
+        eng.state.update_px("111111", 4000)
+        eng.step(_at(13, 5, 31))
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 4000)])
+
+    def test_bought_ticker_no_switch(self):
+        io = IocFakeIO()
+        io.buy_res = {"111111": {"order_no": "A", "status": "submitted",
+                                 "message": ""}}
+        policies = {"O": _pol(ioc=True, own_slots=True, max_orders=1,
+                              pre_buy=lambda c, now: (True, None, False)),
+                    "B": _pol()}
+        c = _cand("111111", "O", limit=5000, qty=10,
+                  fallback={"src": "B", "limit": 4000, "qty": 10})
+        eng = we.Engine(E, URL, [c], policies, io, FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("111111", 5000)
+        t0 = _at(13, 5)
+        eng.step(t0)  # 첫 송신 성공
+        self.assertEqual([x for x in io.calls if x[0] == "buy"],
+                         [("buy", "111111", 10, 5000, True)])
+        io.buy_res = {"111111": {"order_no": "B", "status": "submitted",
+                                 "message": ""}}
+        eng.step(t0 + timedelta(seconds=31))  # 상한 찼어도 반복 송신, 전환 없음
+        self.assertEqual([x for x in io.calls if x[0] == "buy"],
+                         [("buy", "111111", 10, 5000, True),
+                          ("buy", "111111", 10, 5000, True)])
+        self.assertEqual(eng.cands["111111"]["src"], "O")
+        self.assertIn("fallback", eng.cands["111111"])
+        self.assertEqual(io.day_rows()[0]["ord1"], "A,B")
+
+    def test_switch_after_slots_full_unwatched(self):
+        io = FakeIO(rows=[_row("999999", src="A", ord1="X1")],
+                    bf={"X1": {"qty": 5, "price": 4900}})
+        policies = {"A": _pol(),
+                    "O": _pol(own_slots=True,
+                              pre_buy=lambda c, now: (False, "no", False))}
+        c = _cand("222222", "O", limit=5000, qty=10,
+                  fallback={"src": "A", "limit": 4000, "qty": 10})
+        eng = we.Engine(E, URL, [c], policies, io, FakeClock(_at(13, 5)),
+                        max_slots=1, finish_at="13:50:00", tp_price=_tp)
+        eng.state.update_px("222222", 5000)
+        eng.step(_at(13, 5))
+        self.assertTrue(eng.slots_full)
+        self.assertEqual([x for x in io.calls if x[0] == "buy"], [])
+        self.assertEqual(eng.cands["222222"]["src"], "A")  # 전환은 됨
+        self.assertNotIn("222222", eng.watching)  # 감시는 안 함
+
+    def test_restart_keeps_max_orders_and_excludes_slots(self):
+        io = FakeIO(rows=[_row("111111", src="O", ord1="O1"),
+                          _row("222222", src="O", ord1="O2")],
+                    bf={"O1": {"qty": 5, "price": 4900},
+                        "O2": {"qty": 5, "price": 4900}})
+        policies = {"A": _pol(), "O": _pol(own_slots=True, max_orders=2)}
+        eng = we.Engine(E, URL, [_cand("333333", "O"), _cand("444444", "A")],
+                        policies, io, FakeClock(_at(13, 5)),
+                        max_slots=2, finish_at="13:50:00", tp_price=_tp)
+        self.assertEqual(eng._src_n["O"], 2)  # 원장으로 상한 유지
+        eng.state.update_px("333333", 5000)
+        eng.state.update_px("444444", 5000)
+        eng.step(_at(13, 5))
+        self.assertFalse(eng.slots_full)  # own 체결 2건도 공용 자리 아님
+        self.assertEqual([x for x in io.calls if x[0] == "buy"],
+                         [("buy", "444444", 10, 5000)])  # 공용 빔, own 은 상한
+        self.assertIn("333333", eng.watching)
+
+
+class FallbackValidationTest(unittest.TestCase):
+    def test_unknown_src_raises(self):
+        io = FakeIO()
+        c = _cand("111111", "A", fallback={"src": "ZZ", "limit": 4000})
+        with self.assertRaises(ValueError):
+            we.Engine(E, URL, [c], {"A": _pol()}, io, FakeClock(_at(13, 5)),
+                      max_slots=5, finish_at="13:50:00", tp_price=_tp)
+
+
 if __name__ == "__main__":
     unittest.main()
