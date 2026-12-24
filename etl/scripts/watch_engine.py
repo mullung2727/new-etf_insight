@@ -677,6 +677,16 @@ class Engine:
             if (isinstance(_fb, dict) and _fb.get("src") is not None
                     and _fb["src"] not in self._policies):
                 raise ValueError(f"fallback src 미상: {_t} → {_fb['src']}")
+        _rows = {r.get("ticker"): r for r in io.day_rows() or []}
+        for _t, _c in list(self.cands.items()):  # 재시작 — 원장이 fallback src 면 전환 상태로 복원
+            _fb = _c.get("fallback")
+            _r = _rows.get(_t)
+            if (isinstance(_fb, dict) and _fb and _fb.get("src") is not None
+                    and _r is not None and _r.get("ord1")
+                    and _r.get("src") == _fb.get("src")):
+                _new = {**_c, **_fb}
+                _new.pop("fallback", None)
+                self.cands[_t] = _new
         self.watching = set(self.cands)
         self._sent: dict[str, datetime] = {}  # 낸 매수 ord1(정규화) → 낸 시각. ub 갱신 사이 자리 셈·취소용
         self._sent_info: dict[str, tuple[str, str, str]] = {}  # 낸 매수 ord1(정규화) → (ticker, src, 원래 broker 주문번호)
@@ -872,6 +882,16 @@ class Engine:
                 if (isinstance(_fb, dict) and _fb.get("src") is not None
                         and _fb["src"] not in self._policies):
                     raise ValueError(f"fallback src 미상: {t} → {_fb['src']}")
+                if isinstance(_fb, dict) and _fb and _fb.get("src") is not None:
+                    for _r in self._io.day_rows() or []:  # 늦은 후보도 원장이 fallback src 면 전환 상태로
+                        if (_r.get("ticker") == t and _r.get("ord1")
+                                and _r.get("src") == _fb.get("src")):
+                            _new = {**c, **_fb}
+                            _new.pop("fallback", None)
+                            self.cands[t] = _new
+                            c = _new
+                            src = _new.get("src")
+                            break
                 if (now < self._buy_end_dt[src] and src not in self._closed_srcs
                         and (not self.slots_full or src in self._own_srcs)):
                     self.watching.add(t)
