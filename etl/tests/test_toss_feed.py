@@ -1,4 +1,4 @@
-"""toss_feed 단위 테스트 (가짜 websockets·requests, 실제 네트워크 없음).
+"""toss_feed 단위 테스트 (가짜 websockets·requests·Session, 실제 네트워크 없음).
 
 실행 (etl/ 에서):
     cd etl && PYTHONPATH=".." uv run python -m unittest tests.test_toss_feed
@@ -6,12 +6,16 @@
 import asyncio
 import json
 import os
+import tempfile
 import threading
 import time
 import unittest
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+import requests
 
 from scripts import toss_feed
 
@@ -76,33 +80,18 @@ class FakeWS:
 
 
 class FakeResp:
-    def __init__(self, token):
+    def __init__(self, token, expires_in=None):
         self._token = token
+        self._exp = expires_in
 
     def raise_for_status(self):
         pass
 
     def json(self):
-        return {"access_token": self._token}
-
-
-class FakeAsyncio:
-    """toss_feed.asyncio 대용 — get_running_loop().time()만 가짜 시간.
-
-    첫 호출 1000.0, 이후 1006.0 → 첫 발급 뒤 refresh가 5초 간격을 넘겨
-    재발급한다. 나머지 속성은 실제 asyncio에 위임해 스케줄링 영향 없음.
-    """
-
-    def __init__(self):
-        self._n = 0
-
-    def __getattr__(self, name):
-        return getattr(asyncio, name)
-
-    def get_running_loop(self):
-        self._n += 1
-        t = 1000.0 if self._n == 1 else 1006.0
-        return SimpleNamespace(time=lambda: t)
+        d = {"access_token": self._token}
+        if self._exp is not None:
+            d["expires_in"] = self._exp
+        return d
 
 
 class FakeSleepAsyncio:
@@ -119,18 +108,72 @@ class FakeSleepAsyncio:
         await asyncio.sleep(0)
 
 
+class FakePriceResp:
+    def __init__(self, status=200, body=None):
+        self.status_code = status
+        self._body = body if body is not None else {"result": []}
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"http {self.status_code}")
+
+    def json(self):
+        return self._body
+
+
+class FakeSession:
+    script = []
+    calls = []
+    default = None
+
+    def get(self, url, headers=None, timeout=None):
+        FakeSession.calls.append((url, headers, timeout, time.monotonic()))
+        item = FakeSession.script.pop(0) if FakeSession.script else FakeSession.default
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
 def _msg(code="005930", px="104500", ts="2026-12-24T11:42:51.916+09:00"):
     return json.dumps({"type": "message", "topic": f"trade:kr:{code}",
                        "data": {"price": px, "volume": "10", "timestamp": ts,
                                 "currency": "KRW"}})
 
 
+def _row(code="005930", px="104500", ts="2026-12-24T11:42:51.916+09:00"):
+    return {"symbol": code, "timestamp": ts, "lastPrice": px, "currency": "KRW"}
+
+
+def _clock():
+    return FakeClock(datetime(2026, 12, 24, 11, 42, 52))
+
+
 class TossFeedTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._tokfile = Path(self._tmp.name) / "toss_token.json"
+        self._p = patch.object(toss_feed, "_token_path", return_value=self._tokfile)
+        self._p.start()
+        toss_feed._MEM[0] = None
+        toss_feed._MEM[1] = None
+        toss_feed._LAST[0] = 0.0
+        FakeSession.script = []
+        FakeSession.calls = []
+        FakeSession.default = FakePriceResp()
+
+    def tearDown(self):
+        self._p.stop()
+        self._tmp.cleanup()
+
+    def _seed(self, token="T0", ttl=86400):
+        self._tokfile.write_text(json.dumps({"token": token, "expires_at": time.time() + ttl}),
+                                 encoding="utf-8")
+
     def _run(self, codes, ws_frames, clock=None):
         """동기 실행 — FakeWS 가 frames 다 먹으면 stop 건다."""
         stop = threading.Event()
         state = FakeState()
-        clock = clock or FakeClock(datetime(2026, 12, 24, 11, 42, 52))
+        clock = clock or _clock()
         posts, conns, wss = [], [], []
         it = iter(ws_frames)
 
@@ -164,7 +207,7 @@ class TossFeedTest(unittest.TestCase):
                          [("005930", 104500, datetime(2026, 12, 24, 11, 42, 51, 916000))])
         url, headers, timeout = conns[0]
         self.assertEqual(url, "wss://openapi-ws.tossinvest.com/ws/v1")
-        self.assertEqual(headers, {"Authorization": "Bearer T1"})
+        self.assertEqual(headers, {"Authorization": "Bearer " + "T1"})
         self.assertEqual(timeout, 10)
         self.assertEqual(json.loads(wss[0].sent[0]),
                          [{"id": "1"}, {"type": "trade:kr", "codes": ["005930"]}])
@@ -204,8 +247,7 @@ class TossFeedTest(unittest.TestCase):
                 patch.object(toss_feed.requests, "post") as mpost, \
                 patch.object(toss_feed, "websockets", SimpleNamespace(connect=None)), \
                 patch("builtins.print") as mprint:
-            toss_feed.run(state, stop, FakeClock(datetime(2026, 12, 24, 11, 42, 52)),
-                          codes=["005930"])
+            toss_feed.run(state, stop, _clock(), codes=["005930"])
         mpost.assert_not_called()
         self.assertEqual(state.calls, [])
         self.assertEqual(mprint.call_count, 1)
@@ -224,9 +266,9 @@ class TossFeedTest(unittest.TestCase):
         self.assertTrue(any("200종목만" in p for p in prints))
 
     def test_auth_revoked_two_conns_reissue_once(self):
+        self._seed("T0")
         stop = threading.Event()
         state = FakeState()
-        clock = FakeClock(datetime(2026, 12, 24, 11, 42, 52))
         codes = [f"{i:06d}" for i in range(150)]
         err = json.dumps({"type": "error", "error": {"code": "auth-revoked"}})
         posts, conns = [], []
@@ -242,9 +284,8 @@ class TossFeedTest(unittest.TestCase):
         with patch.dict(os.environ, KEYS), \
                 patch.object(toss_feed.requests, "post", side_effect=fake_post), \
                 patch.object(toss_feed, "websockets", SimpleNamespace(connect=fake_connect)), \
-                patch.object(toss_feed, "asyncio", FakeAsyncio()), \
                 patch("builtins.print") as mprint:
-            th = threading.Thread(target=toss_feed.run, args=(state, stop, clock),
+            th = threading.Thread(target=toss_feed.run, args=(state, stop, _clock()),
                                   kwargs={"codes": codes}, daemon=True)
             th.start()
             self._wait(lambda: sum("auth-revoked" in str(c.args[0])
@@ -252,13 +293,13 @@ class TossFeedTest(unittest.TestCase):
             stop.set()
             th.join(timeout=10)
         self.assertFalse(th.is_alive())
-        self.assertEqual(len(posts), 2)  # 첫 발급 + 재발급 1번
+        self.assertEqual(len(posts), 1)  # 파일 T0 재사용 + 재발급 1번
         self.assertEqual(conns[0], conns[1])  # 같은 토큰으로 시작
 
     def test_401_reissues_token(self):
+        self._seed("T0")
         stop = threading.Event()
         state = FakeState()
-        clock = FakeClock(datetime(2026, 12, 24, 11, 42, 52))
         posts, n = [], [0]
 
         class E401(Exception):
@@ -279,16 +320,15 @@ class TossFeedTest(unittest.TestCase):
         with patch.dict(os.environ, KEYS), \
                 patch.object(toss_feed.requests, "post", side_effect=fake_post), \
                 patch.object(toss_feed, "websockets", SimpleNamespace(connect=fake_connect)), \
-                patch.object(toss_feed, "asyncio", FakeAsyncio()), \
                 patch("builtins.print"):
-            th = threading.Thread(target=toss_feed.run, args=(state, stop, clock),
+            th = threading.Thread(target=toss_feed.run, args=(state, stop, _clock()),
                                   kwargs={"codes": ["005930"]}, daemon=True)
             th.start()
             self._wait(lambda: len(state.calls) >= 1)
             stop.set()
             th.join(timeout=10)
         self.assertFalse(th.is_alive())
-        self.assertEqual(len(posts), 2)
+        self.assertEqual(len(posts), 1)
         self.assertEqual(state.calls[0][:2], ("005930", 104500))
 
     def test_alt_link_order(self):
@@ -301,7 +341,6 @@ class TossFeedTest(unittest.TestCase):
     def test_auth_revoked_sleeps_before_reconnect(self):
         stop = threading.Event()
         state = FakeState()
-        clock = FakeClock(datetime(2026, 12, 24, 11, 42, 52))
         err = json.dumps({"type": "error", "error": {"code": "auth-revoked"}})
         posts = []
 
@@ -318,7 +357,7 @@ class TossFeedTest(unittest.TestCase):
                 patch.object(toss_feed, "websockets", SimpleNamespace(connect=fake_connect)), \
                 patch.object(toss_feed, "asyncio", fake_aio), \
                 patch("builtins.print"):
-            th = threading.Thread(target=toss_feed.run, args=(state, stop, clock),
+            th = threading.Thread(target=toss_feed.run, args=(state, stop, _clock()),
                                   kwargs={"codes": ["005930"]}, daemon=True)
             th.start()
             self._wait(lambda: any(s == 2 for s in fake_aio.sleeps))
@@ -327,6 +366,199 @@ class TossFeedTest(unittest.TestCase):
         self.assertFalse(th.is_alive())
         self.assertIn(2, fake_aio.sleeps)
         self.assertIn((0, False), state.alt_calls)
+
+    def test_token_file_reused_no_issue(self):
+        self._seed("TF")
+        with patch.object(toss_feed.requests, "post") as mpost:
+            self.assertEqual(toss_feed._token_get("id", "sec"), "TF")
+        mpost.assert_not_called()
+
+    def test_token_expiring_reissues_and_saves(self):
+        self._seed("TO", ttl=100)
+        with patch.object(toss_feed.requests, "post",
+                           return_value=FakeResp("TN", 3600)) as mpost:
+            self.assertEqual(toss_feed._token_get("id", "sec"), "TN")
+        self.assertEqual(mpost.call_count, 1)
+        d = json.loads(self._tokfile.read_text(encoding="utf-8"))
+        self.assertEqual(d["token"], "TN")
+        self.assertAlmostEqual(d["expires_at"], time.time() + 3600, delta=60)
+
+    def test_token_refresh_reuses_newer_file(self):
+        self._seed("TN")
+        with patch.object(toss_feed.requests, "post") as mpost:
+            self.assertEqual(toss_feed._token_refresh("id", "sec", "TO"), "TN")
+        mpost.assert_not_called()
+        self.assertEqual(toss_feed._MEM[0], "TN")
+
+    def test_token_concurrent_get_issues_once(self):
+        def fake_post(url, data=None, timeout=None):
+            time.sleep(0.2)
+            return FakeResp("T1")
+
+        with patch.object(toss_feed.requests, "post", side_effect=fake_post) as mpost:
+            ths = [threading.Thread(target=lambda: toss_feed._token_get("id", "sec"))
+                   for _ in range(2)]
+            for t in ths:
+                t.start()
+            for t in ths:
+                t.join(timeout=5)
+        self.assertEqual(mpost.call_count, 1)
+        d = json.loads(self._tokfile.read_text(encoding="utf-8"))
+        self.assertAlmostEqual(d["expires_at"], time.time() + 86400, delta=60)
+
+    def test_token_stale_lock_removed(self):
+        lp = self._tokfile.parent / "toss_token.json.lock"
+        lp.write_text("x", encoding="utf-8")
+        old = time.time() - 40
+        os.utime(str(lp), (old, old))
+        with patch.object(toss_feed.requests, "post", return_value=FakeResp("T1")):
+            self.assertEqual(toss_feed._token_get("id", "sec"), "T1")
+        self.assertFalse(lp.exists())
+
+    def _poll(self, state, stop, codes, interval=0.05):
+        return threading.Thread(target=toss_feed.poll, args=(state, stop, _clock()),
+                                kwargs={"codes": codes, "interval": interval}, daemon=True)
+
+    def test_poll_ok_and_dedup(self):
+        FakeSession.default = FakePriceResp(200, {"result": [_row()]})
+        stop = threading.Event()
+        state = FakeState()
+        posts = []
+
+        def fake_post(url, data=None, timeout=None):
+            posts.append(url)
+            return FakeResp("T1")
+
+        with patch.dict(os.environ, KEYS), \
+                patch.object(toss_feed.requests, "post", side_effect=fake_post), \
+                patch.object(toss_feed.requests, "Session", FakeSession), \
+                patch("builtins.print") as mprint:
+            th = self._poll(state, stop, ["005930"])
+            th.start()
+            self._wait(lambda: len(FakeSession.calls) >= 2)
+            stop.set()
+            th.join(timeout=5)
+        self.assertFalse(th.is_alive())
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(state.calls,
+                         [("005930", 104500, datetime(2026, 12, 24, 11, 42, 51, 916000))])
+        self.assertIn((("poll", 0), False), state.alt_calls)
+        self.assertIn((("poll", 0), True), state.alt_calls)
+        prints = [str(c.args[0]) for c in mprint.call_args_list if c.args]
+        self.assertTrue(any("조회" in p and "실패" in p and "최대간격" in p for p in prints))
+        self.assertFalse(any("T1" in p for p in prints))
+
+    def test_poll_401_reissues(self):
+        self._seed("T0")
+        FakeSession.script = [FakePriceResp(401),
+                              FakePriceResp(200, {"result": [_row()]})]
+        FakeSession.default = FakePriceResp()
+        stop = threading.Event()
+        state = FakeState()
+        posts = []
+
+        def fake_post(url, data=None, timeout=None):
+            posts.append(url)
+            return FakeResp("T1")
+
+        with patch.dict(os.environ, KEYS), \
+                patch.object(toss_feed.requests, "post", side_effect=fake_post), \
+                patch.object(toss_feed.requests, "Session", FakeSession), \
+                patch("builtins.print"):
+            th = self._poll(state, stop, ["005930"])
+            th.start()
+            self._wait(lambda: len(state.calls) >= 1)
+            stop.set()
+            th.join(timeout=5)
+        self.assertFalse(th.is_alive())
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(FakeSession.calls[0][1], {"Authorization": "Bearer " + "T0"})
+        self.assertEqual(FakeSession.calls[1][1], {"Authorization": "Bearer " + "T1"})
+        self.assertEqual(state.calls[0][:2], ("005930", 104500))
+
+    def test_poll_429_waits(self):
+        FakeSession.script = [FakePriceResp(429)]
+        FakeSession.default = FakePriceResp(200, {"result": [_row()]})
+        stop = threading.Event()
+        state = FakeState()
+        with patch.dict(os.environ, KEYS), \
+                patch.object(toss_feed.requests, "post", return_value=FakeResp("T1")), \
+                patch.object(toss_feed.requests, "Session", FakeSession), \
+                patch("builtins.print"):
+            th = self._poll(state, stop, ["005930"])
+            th.start()
+            self._wait(lambda: len(state.calls) >= 1 and len(FakeSession.calls) >= 2)
+            stop.set()
+            th.join(timeout=5)
+        self.assertFalse(th.is_alive())
+        gap = FakeSession.calls[1][3] - FakeSession.calls[0][3]
+        self.assertGreaterEqual(gap, 0.9)
+        self.assertIn((("poll", 0), False), state.alt_calls)
+
+    def test_poll_error_continues_and_throttles_print(self):
+        FakeSession.script = [ConnectionError("x"), ConnectionError("y")]
+        FakeSession.default = FakePriceResp(200, {"result": [_row()]})
+        stop = threading.Event()
+        state = FakeState()
+        with patch.dict(os.environ, KEYS), \
+                patch.object(toss_feed.requests, "post", return_value=FakeResp("T1")), \
+                patch.object(toss_feed.requests, "Session", FakeSession), \
+                patch("builtins.print") as mprint:
+            th = self._poll(state, stop, ["005930"])
+            th.start()
+            self._wait(lambda: len(state.calls) >= 1)
+            stop.set()
+            th.join(timeout=5)
+        self.assertFalse(th.is_alive())
+        self.assertEqual(len(state.calls), 1)
+        prints = [str(c.args[0]) for c in mprint.call_args_list if c.args]
+        self.assertEqual(sum("ConnectionError" in p for p in prints), 1)
+
+    def test_poll_stop_fast(self):
+        stop = threading.Event()
+        state = FakeState()
+        with patch.dict(os.environ, KEYS), \
+                patch.object(toss_feed.requests, "post", return_value=FakeResp("T1")), \
+                patch.object(toss_feed.requests, "Session", FakeSession), \
+                patch("builtins.print"):
+            th = self._poll(state, stop, ["005930"], interval=0.5)
+            th.start()
+            time.sleep(0.2)
+            t0 = time.monotonic()
+            stop.set()
+            th.join(timeout=2)
+        self.assertFalse(th.is_alive())
+        self.assertLess(time.monotonic() - t0, 2)
+
+    def test_poll_650_trims_to_600(self):
+        codes = [f"{i:06d}" for i in range(650)]
+        stop = threading.Event()
+        state = FakeState()
+        posts = []
+
+        def fake_post(url, data=None, timeout=None):
+            posts.append(url)
+            return FakeResp("T1")
+
+        with patch.dict(os.environ, KEYS), \
+                patch.object(toss_feed.requests, "post", side_effect=fake_post), \
+                patch.object(toss_feed.requests, "Session", FakeSession), \
+                patch("builtins.print") as mprint:
+            th = self._poll(state, stop, codes)
+            th.start()
+            self._wait(lambda: len({c[0] for c in FakeSession.calls}) >= 3)
+            stop.set()
+            th.join(timeout=5)
+        self.assertFalse(th.is_alive())
+        self.assertEqual(len(posts), 1)
+        got = set()
+        for url, *_ in FakeSession.calls:
+            got.update(url.split("symbols=")[1].split(","))
+        self.assertEqual(got, set(codes[:600]))
+        for i in range(3):
+            self.assertIn((("poll", i), False), state.alt_calls)
+        prints = [str(c.args[0]) for c in mprint.call_args_list if c.args]
+        self.assertTrue(any("600종목만" in p for p in prints))
 
 
 if __name__ == "__main__":
