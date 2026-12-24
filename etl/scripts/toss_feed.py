@@ -4,9 +4,10 @@ import json
 import os
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, time as dtime, timedelta, timezone
+from pathlib import Path
 import requests
-from new_etf_insight.data_paths import db_dir
 try:
     import websockets
 except ImportError:
@@ -20,10 +21,10 @@ _LAST = [0.0]
 _TM = threading.Lock()
 
 def _token_path():
-    return db_dir() / "toss_token.json"
+    return Path(__file__).resolve().parents[2] / "broker" / ".token_cache.toss.json"
 
 def _lock_for(p):
-    return p.parent / "toss_token.json.lock"
+    return p.with_name(p.name + ".lock")
 
 def _read_file(p):
     try:
@@ -36,40 +37,34 @@ def _read_file(p):
         return None, None, True
 
 def _write_file(p, t, exp):
-    try:
-        tmp = p.parent / (p.name + ".tmp")
-        tmp.write_text(json.dumps({"token": t, "expires_at": exp}), encoding="utf-8")
-        os.replace(str(tmp), str(p))
-    except OSError as e:
-        print(f"[toss] 토큰 파일 쓰기 실패: {type(e).__name__}", flush=True)
-
-def _acquire(lp):
-    end = time.monotonic() + 15
-    while True:
+    for i in range(5):
         try:
-            fd = os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.close(fd)
-            return
-        except FileExistsError:
-            try:
-                old = time.time() - os.path.getmtime(str(lp)) > 30
-            except OSError:
-                old = False
-            if old:
-                try:
-                    os.unlink(str(lp))
-                except OSError:
-                    pass
-                continue
-            if time.monotonic() >= end:
-                raise TimeoutError("toss token lock")
-            time.sleep(0.05)
+            tmp = p.parent / (p.name + ".tmp")
+            tmp.write_text(json.dumps({"token": t, "expires_at": exp}), encoding="utf-8")
+            return os.replace(str(tmp), str(p))
+        except OSError as e:
+            time.sleep(0.2) if i < 4 else print(f"[toss] 토큰 파일 쓰기 실패: {type(e).__name__}", flush=True)
 
-def _release(lp):
+@contextmanager
+def _locked(lp, timeout=15):
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    h = open(lp, "a+b")
     try:
-        os.unlink(str(lp))
-    except OSError:
-        pass
+        end = time.monotonic() + timeout
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt; h.seek(0); msvcrt.locking(h.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl; fcntl.flock(h.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= end:
+                    raise TimeoutError("toss token lock")
+                time.sleep(0.05)
+        yield
+    finally:
+        h.close()
 
 def _fresh(exp):
     return isinstance(exp, (int, float)) and exp - time.time() > 8 * 3600
@@ -93,38 +88,32 @@ def _token_get(cid, secret):
         t, exp, brk = _read_file(p)
         if t and _fresh(exp):
             return _save(t, exp)
-        if brk and _MEM[0]:
+        if brk and _MEM[0] and isinstance(_MEM[1], (int, float)) and _MEM[1] > time.time():
             return _MEM[0]
-        _acquire(_lock_for(p))
-        try:
+        with _locked(_lock_for(p)):
             t, exp, brk = _read_file(p)
             if t and _fresh(exp):
                 return _save(t, exp)
-            if brk and _MEM[0]:
+            if brk and _MEM[0] and isinstance(_MEM[1], (int, float)) and _MEM[1] > time.time():
                 return _MEM[0]
             t, exp = _issue(cid, secret)
             _write_file(p, t, exp)
             return _save(t, exp)
-        finally:
-            _release(_lock_for(p))
 
 def _token_refresh(cid, secret, failed):
     with _TM:
         p = _token_path()
-        _acquire(_lock_for(p))
-        try:
+        with _locked(_lock_for(p)):
             t, exp, brk = _read_file(p)
             if t and t != failed and isinstance(exp, (int, float)) and exp > time.time():
                 return _save(t, exp)
-            if brk and _MEM[0]:
+            if brk and _MEM[0] and _MEM[0] != failed and isinstance(_MEM[1], (int, float)) and _MEM[1] > time.time():
                 return _MEM[0]
             if time.monotonic() - _LAST[0] < 5:
                 return _MEM[0] or failed
             t, exp = _issue(cid, secret)
             _write_file(p, t, exp)
             return _save(t, exp)
-        finally:
-            _release(_lock_for(p))
 
 class _Token:
     """두 연결 공유 — 파일로 프로세스 간 공유, 5초 간격."""
@@ -135,8 +124,11 @@ class _Token:
         async with self._lock:
             return await asyncio.to_thread(_token_get, self._cid, self._secret)
     async def refresh(self, failed):
-        async with self._lock:
-            return await asyncio.to_thread(_token_refresh, self._cid, self._secret, failed)
+        try:
+            async with self._lock:
+                return await asyncio.to_thread(_token_refresh, self._cid, self._secret, failed)
+        except Exception as e:
+            print(f"[toss] 재발급 실패: {type(e).__name__}", flush=True)
 
 def _traded(clock, ts):
     try:
@@ -192,8 +184,8 @@ async def _conn(tag, state, stop, clock, tok, codes, stats, idx):
                     except asyncio.TimeoutError:
                         continue
                     if _frame(tag, state, clock, raw, stats, idx) == "auth":
-                        await tok.refresh(mine)
                         state.alt_link(idx, False)
+                        await tok.refresh(mine)
                         await asyncio.sleep(2)
                         break
         except Exception as exc:
@@ -253,7 +245,8 @@ def _poll_worker(state, stop, clock, tag, cid, secret, grp, idx, n, interval, re
                     break
             else:
                 r.raise_for_status()
-                for row in (r.json().get("result") or []):
+                rows = r.json().get("result") or []
+                for row in rows:
                     sym = str(row.get("symbol") or "")
                     ts = row.get("timestamp")
                     if not sym or ts is None:
@@ -269,8 +262,8 @@ def _poll_worker(state, stop, clock, tag, cid, secret, grp, idx, n, interval, re
                     if traded is None:
                         continue
                     state.update_alt(sym, px, traded)
-                res[0] += 1
-                state.alt_link(key, True)
+                res[0 if rows else 1] += 1
+                state.alt_link(key, bool(rows))
         except Exception as e:
             res[1] += 1
             state.alt_link(key, False)
