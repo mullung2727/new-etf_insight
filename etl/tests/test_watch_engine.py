@@ -3,14 +3,18 @@
 실행 (etl/ 에서):
     cd etl && PYTHONPATH=".." uv run python -m unittest tests.test_watch_engine
 """
+import contextlib
+import io
 import json
 import os
+import tempfile
 import threading
 import unittest
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
 from scripts import watch_engine as we
+from scripts import watch_events
 
 E = "20261207"
 URL = "http://fake:8001"
@@ -3784,6 +3788,421 @@ class RefreshFailRestMsgTest(unittest.TestCase):
         self.assertTrue(eng.done)
         self.assertEqual(len(notified), 1)
         self.assertIn("111111", notified[0])
+
+
+# --- 아래: 사건 기록(events) ---
+
+
+class _FailIO(FakeIO):
+    """조회 실패 재현용 — fail 집합에 든 조회는 None."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.fail = set()
+
+    def fills(self, side):
+        return None if "fills" in self.fail else super().fills(side)
+
+    def unfilled(self, side):
+        return None if "unfilled" in self.fail else super().unfilled(side)
+
+    def tradable(self):
+        return None if "tradable" in self.fail else super().tradable()
+
+
+def _evlog(tmp, clock):
+    p = os.path.join(tmp, "ev.jsonl")
+    return watch_events.EventLog(p, clock), p
+
+
+def _read_evs(path):
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def _is_subseq(hay, needle):
+    it = iter(hay)
+    return all(n in it for n in needle)
+
+
+class EventOrderTest(unittest.TestCase):
+    def test_touch_judge_send_fill_cancel_in_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clk = FakeClock(_at(13, 5))
+            io = FakeIO()
+            log, path = _evlog(tmp, clk)
+            policies = {"A": _pol(pre_buy=lambda c, now: (True, None, False),
+                                   cancel_unfilled_at="13:15:00",
+                                   tp_mult=1.04, close_at="13:45:00")}
+            eng = we.Engine(E, URL, [_cand("111111")], policies, io, clk,
+                            max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                            events=log)
+            eng.state.update_px("111111", 5000)
+            eng.step(_at(13, 5))  # 닿음→판정→주문
+            io.bf[norm("B_111111")] = {"qty": 4, "price": 4900}
+            io.ub[norm("B_111111")] = {"ticker": "111111", "oso_qty": 6}
+            eng.state.set_poke()
+            eng.step(_at(13, 5, 31))  # 부분 체결
+            eng.step(_at(13, 15))  # 미체결 취소
+            recs = _read_evs(path)
+        evs = [r["ev"] for r in recs]
+        self.assertTrue(_is_subseq(evs, ["touch", "judge", "send", "fill", "cancel"]))
+        send = next(r for r in recs if r["ev"] == "send")
+        self.assertEqual((send["t"], send["qty"], send["kind"],
+                          send["status"], send["no"]),
+                         ("111111", 10, "limit", "submitted", "B_111111"))
+        self.assertIn("ms", send)
+        judge = next(r for r in recs if r["ev"] == "judge")
+        self.assertEqual((judge["t"], judge["ok"]), ("111111", True))
+        fill = next(r for r in recs if r["ev"] == "fill")
+        self.assertEqual((fill["t"], fill["qty"], fill["total"]),
+                         ("111111", 4, 4))
+        cancel = next(r for r in recs if r["ev"] == "cancel")
+        self.assertEqual((cancel["t"], cancel["ok"], cancel["why"]),
+                         ("111111", True, "시간"))
+
+    def test_start_cand_end_via_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clk = FakeClock(_at(14, 0))
+            io = FakeIO()
+            log, path = _evlog(tmp, clk)
+            notified = []
+            eng = we.Engine(E, URL, [_cand("111111", "A"), _cand("222222", "B")],
+                            {"A": _pol(end="13:30:00"), "B": _pol(end="13:30:00")},
+                            io, clk, max_slots=5, finish_at="13:50:00",
+                            tp_price=_tp, notify=notified.append, events=log)
+            with patch.object(we, "sse_loop", lambda *a, **k: None):
+                eng.run()
+            recs = _read_evs(path)
+        start = recs[0]
+        self.assertEqual(start["ev"], "start")
+        self.assertEqual((start["day"], start["cands"], start["srcs"],
+                          start["max_slots"]),
+                         (E, 2, ["A", "B"], 5))
+        self.assertEqual(set(start["policies"]), {"A", "B"})
+        cands = [r for r in recs if r["ev"] == "cand"]
+        self.assertEqual(sorted(r["t"] for r in cands), ["111111", "222222"])
+        end = recs[-1]
+        self.assertEqual((end["ev"], end["done"]), ("end", "완료"))
+        self.assertIn("ordered", end["stats"])
+
+
+class EventQueryTest(unittest.TestCase):
+    def test_fail_streak_and_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clk = FakeClock(_at(13, 5))
+            io = _FailIO()
+            io.fail.add("fills")
+            log, path = _evlog(tmp, clk)
+            eng = we.Engine(E, URL, [_cand("111111")], {"A": _pol()}, io,
+                            clk, max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                            events=log)
+            eng.step(_at(13, 5))  # 실패 1
+            eng.step(_at(13, 5, 31))  # 재시도 실패 2
+            io.fail.clear()
+            eng.step(_at(13, 6, 2))  # 성공 — 복구
+            recs = _read_evs(path)
+        fails = [r for r in recs if r["ev"] == "query_fail"]
+        self.assertEqual([f["streak"] for f in fails], [1, 2])
+        self.assertIn("fills_buy", fails[0]["which"])
+        self.assertIn("fills_sell", fails[0]["which"])
+        oks = [r for r in recs if r["ev"] == "query_ok"]
+        self.assertEqual(len(oks), 1)
+        self.assertAlmostEqual(oks[0]["after_s"], 62.0)
+
+
+class EventSkipTest(unittest.TestCase):
+    def test_same_reason_once_then_new_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clk = FakeClock(_at(13, 5))
+            io = FakeIO()
+            log, path = _evlog(tmp, clk)
+            eng = we.Engine(E, URL, [_cand("111111")],
+                            {"A": _pol(max_orders=10)}, io, clk,
+                            max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                            day_budget=0, events=log)
+            eng.state.update_px("111111", 5000)
+            eng.step(_at(13, 5))  # 돈 부족 (일반 주문은 감시에서 빠짐)
+            eng.watching.add("111111")
+            eng.step(_at(13, 5, 1))  # 같은 이유 — 추가 없음
+            eng._day_budget = 10 ** 9
+            eng._src_n["A"] = 10
+            eng.watching.add("111111")
+            eng.step(_at(13, 5, 2))  # 상한 — 이유 바뀜 → 기록
+            eng.step(_at(13, 5, 3))  # 같은 이유 — 추가 없음 (상한은 감시 유지)
+            recs = _read_evs(path)
+        skips = [r for r in recs if r["ev"] == "skip"]
+        self.assertEqual([(s["t"], s["why"]) for s in skips],
+                         [("111111", "돈"), ("111111", "상한")])
+        self.assertIn("used", skips[0])
+        self.assertIn("budget_left", skips[0])
+        touches = [r for r in recs if r["ev"] == "touch"]
+        self.assertEqual(len(touches), 1)  # 처음 1회만
+
+
+class EventExceptTest(unittest.TestCase):
+    def test_exception_carries_location_and_snap_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notified = []
+            clk = FakeClock(_at(13, 5))
+            io = FakeIO()
+            log, path = _evlog(tmp, clk)
+
+            def boom(c, now):
+                raise RuntimeError("pre-buy boom")
+
+            eng = we.Engine(E, URL, [_cand("111111")],
+                            {"A": _pol(pre_buy=boom)}, io, clk,
+                            max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                            notify=notified.append, events=log)
+            eng.state.update_px("111111", 5000)
+            with patch.object(we, "sse_loop", lambda *a, **k: None):
+                stats = eng.run()
+            recs = _read_evs(path)
+        self.assertEqual(stats["fatal"], "RuntimeError('pre-buy boom')")
+        self.assertTrue(any("위치: 매수 판정 111111" in e
+                            for e in stats["errors"]))
+        self.assertIn("위치: 매수 판정 111111", notified[0])
+        errs = [r for r in recs if r["ev"] == "error"]
+        self.assertEqual(len(errs), 1)
+        self.assertEqual(errs[0]["at"], "매수 판정 111111")
+        self.assertTrue(errs[0]["trace"])
+        self.assertLessEqual(len(errs[0]["trace"]), 5)
+        snaps = [r for r in recs if r["ev"] == "snap"]
+        self.assertEqual(len(snaps), 2)  # 정상 바퀴 1 + 예외 때 1
+        ei = next(i for i, r in enumerate(recs) if r["ev"] == "error")
+        self.assertEqual(recs[ei - 1]["ev"], "snap")  # 마지막 snap 이 error 바로 앞
+        ends = [r for r in recs if r["ev"] == "end"]
+        self.assertEqual(ends[0]["done"], "예외")
+
+    def test_location_without_events(self):
+        notified = []
+        clk = FakeClock(_at(13, 5))
+        io = FakeIO()
+
+        def boom(c, now):
+            raise RuntimeError("x")
+
+        eng = we.Engine(E, URL, [_cand("111111")],
+                        {"A": _pol(pre_buy=boom)}, io, clk,
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        notify=notified.append)  # events 없음
+        eng.state.update_px("111111", 5000)
+        with patch.object(we, "sse_loop", lambda *a, **k: None):
+            stats = eng.run()
+        self.assertTrue(any("위치: 매수 판정 111111" in e
+                            for e in stats["errors"]))
+        self.assertIn("위치: 매수 판정 111111", notified[0])
+
+
+class EventNoEffectTest(unittest.TestCase):
+    def _drive(self, eng, io):
+        eng.state.update_px("111111", 5000)
+        eng.step(_at(13, 5))
+        io.bf[norm("B_111111")] = {"qty": 10, "price": 4900}
+        eng.state.set_poke()
+        eng.step(_at(13, 5, 31))
+        eng.step(_at(13, 15))
+
+    def _build(self, events):
+        io = FakeIO()
+        policies = {"A": _pol(pre_buy=lambda c, now: (True, None, False),
+                               cancel_unfilled_at="13:15:00",
+                               tp_mult=1.04, close_at="13:45:00")}
+        eng = we.Engine(E, URL, [_cand("111111")], policies, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        events=events)
+        return eng, io
+
+    def test_io_calls_identical_with_and_without_events(self):
+        eng0, io0 = self._build(None)
+        self._drive(eng0, io0)
+        with tempfile.TemporaryDirectory() as tmp:
+            log, path = _evlog(tmp, FakeClock(_at(13, 5)))
+            eng1, io1 = self._build(log)
+            self._drive(eng1, io1)
+            self.assertTrue(_read_evs(path))  # 기록은 남음
+        self.assertEqual(io0.calls, io1.calls)
+
+
+class EventThrowingLoggerTest(unittest.TestCase):
+    def test_logger_exception_does_not_stop_trading(self):
+        class Boom:
+            def log(self, *a, **k):
+                raise RuntimeError("boom")
+
+        io = FakeIO()
+        eng = we.Engine(E, URL, [_cand("111111")], {"A": _pol()}, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        events=Boom())
+        eng.state.update_px("111111", 5000)
+        eng.step(_at(13, 5))  # 예외 없이 매수까지
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 5000)])
+
+
+class EventRecordSafeTest(unittest.TestCase):
+    def test_snap_live_boom_step_continues(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clk = FakeClock(_at(13, 5))
+            io = FakeIO()
+            log, path = _evlog(tmp, clk)
+            eng = we.Engine(E, URL, [_cand("111111")], {"A": _pol()}, io,
+                            clk, max_slots=5, finish_at="13:50:00",
+                            tp_price=_tp, day_budget=10 ** 9, events=log)
+            eng.state.update_px("111111", 5000)
+            with patch.object(we.Engine, "_snap_live",
+                              side_effect=RuntimeError("snap boom")):
+                eng.step(_at(13, 5))  # snap 계산 터져도 바퀴 계속
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 5000)])
+
+    def test_budget_left_boom_step_continues(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clk = FakeClock(_at(13, 5))
+            io = FakeIO()
+            log, path = _evlog(tmp, clk)
+            eng = we.Engine(E, URL, [_cand("111111")], {"A": _pol()}, io,
+                            clk, max_slots=5, finish_at="13:50:00",
+                            tp_price=_tp, day_budget=10 ** 9, events=log)
+            eng.state.update_px("111111", 5000)
+            with patch.object(we.Engine, "_ev_budget_left",
+                              side_effect=RuntimeError("left boom")):
+                eng.step(_at(13, 5))  # snap 쪽 남은 금액 계산 터져도 계속
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 5000)])
+
+    def test_spent_boom_snap_swallowed_but_budget_qty_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clk = FakeClock(_at(13, 5))
+            io = FakeIO()
+            log, path = _evlog(tmp, clk)
+            eng = we.Engine(E, URL, [_cand("111111")], {"A": _pol()}, io,
+                            clk, max_slots=5, finish_at="13:50:00",
+                            tp_price=_tp, day_budget=10 ** 9, events=log)
+            eng.state.update_px("111111", 5000)
+            with patch.object(we.Engine, "_spent_amount",
+                              side_effect=RuntimeError("spent boom")):
+                with self.assertRaises(RuntimeError):
+                    eng.step(_at(13, 5))  # _budget_qty 경로는 그대로 올림
+        self.assertEqual([c for c in io.calls if c[0] == "buy"], [])
+
+    def test_fatal_note_boom_still_cancels_rest(self):
+        notified = []
+        io = IocFakeIO()
+        io.buy_res = {"111111": {"order_no": "a", "status": "submitted",
+                                 "message": ""}}
+        clk = FakeClock(_at(13, 5))
+        with tempfile.TemporaryDirectory() as tmp:
+            log, path = _evlog(tmp, clk)
+            eng = we.Engine(E, URL, [_cand("111111", "A")],
+                            {"A": _pol(ioc=True, rest_s=10)},
+                            io, clk, max_slots=5, finish_at="13:50:00",
+                            tp_price=_tp, notify=notified.append, events=log)
+            eng.state.update_px("111111", 5000)
+            eng.step(_at(13, 5))  # 매수 — 걸어두기 상태
+            self.assertIn("111111", eng._rest)
+            with patch.object(we, "sse_loop", lambda *a, **k: None):
+                with patch.object(we.Engine, "step",
+                                  side_effect=RuntimeError("boom")):
+                    with patch.object(we.Engine, "_emit_snap",
+                                      side_effect=RuntimeError("snap boom")):
+                        with patch.object(we.chase_engine,
+                                          "cancel_confirmed",
+                                          return_value=True) as cc:
+                            stats = eng.run()
+        self.assertEqual(stats["fatal"], "RuntimeError('boom')")
+        self.assertTrue(any(c.args[1:3] == ("a", "111111")
+                            for c in cc.call_args_list))
+        self.assertEqual(len(notified), 1)
+
+    def test_swallowed_warns_once(self):
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            clk = FakeClock(_at(13, 5))
+            fio = FakeIO()
+            log, path = _evlog(tmp, clk)
+            eng = we.Engine(E, URL, [_cand("111111")], {"A": _pol()}, fio,
+                            clk, max_slots=5, finish_at="13:50:00",
+                            tp_price=_tp, events=log)
+            with patch.object(we.Engine, "_snap_live",
+                              side_effect=RuntimeError("x")):
+                with contextlib.redirect_stdout(buf):
+                    eng._emit_snap(_at(13, 5), [], 0, 0)
+                    eng._emit_snap(_at(13, 5, 1), [], 0, 0)
+        self.assertEqual(buf.getvalue().count("기록 계산 실패"), 1)
+
+
+class EventWhereTest(unittest.TestCase):
+    def test_pre_buy_boom_with_rest_keeps_where(self):
+        notified = []
+        fio = IocFakeIO()
+        fio.buy_res = {"111111": {"order_no": "a", "status": "submitted",
+                                  "message": ""}}
+        clk = FakeClock(_at(13, 5))
+        gate = {"boom": False}
+
+        def pre_buy(c, now):
+            if gate["boom"]:
+                raise RuntimeError("pre-buy boom")
+            return True, None, False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log, path = _evlog(tmp, clk)
+            eng = we.Engine(E, URL, [_cand("111111", "A"),
+                                    _cand("222222", "A")],
+                            {"A": _pol(ioc=True, rest_s=10,
+                                         pre_buy=pre_buy)},
+                            fio, clk, max_slots=5, finish_at="13:50:00",
+                            tp_price=_tp, notify=notified.append, events=log)
+            eng.state.update_px("111111", 5000)
+            eng.step(_at(13, 5))  # 111111 매수 — 걸어두기 상태
+            self.assertIn("111111", eng._rest)
+            gate["boom"] = True
+            eng.state.update_px("222222", 5000)
+            with patch.object(we, "sse_loop", lambda *a, **k: None):
+                with patch.object(we.chase_engine, "cancel_confirmed",
+                                  return_value=True) as cc:
+                    stats = eng.run()
+            recs = _read_evs(path)
+        self.assertEqual(stats["fatal"], "RuntimeError('pre-buy boom')")
+        self.assertTrue(any(c.args[1:3] == ("a", "111111")
+                            for c in cc.call_args_list))
+        self.assertTrue(any("위치: 매수 판정 222222" in e
+                            for e in stats["errors"]))
+        self.assertEqual(len(notified), 1)
+        self.assertIn("위치: 매수 판정 222222", notified[0])
+        errs = [r for r in recs if r["ev"] == "error"]
+        self.assertEqual([e["at"] for e in errs], ["매수 판정 222222"])
+
+    def test_cleanup_boom_logged_with_cleanup_step(self):
+        notified = []
+        fio = FakeIO()
+        clk = FakeClock(_at(13, 5))
+
+        def boom(c, now):
+            raise RuntimeError("pre-buy boom")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log, path = _evlog(tmp, clk)
+            eng = we.Engine(E, URL, [_cand("111111")],
+                            {"A": _pol(pre_buy=boom)}, fio,
+                            clk, max_slots=5, finish_at="13:50:00",
+                            tp_price=_tp, notify=notified.append, events=log)
+            eng.state.update_px("111111", 5000)
+            with patch.object(we, "sse_loop", lambda *a, **k: None):
+                with patch.object(we.Engine, "_close_srcs",
+                                  side_effect=RuntimeError("close boom")):
+                    stats = eng.run()
+            recs = _read_evs(path)
+        self.assertEqual(stats["fatal"], "RuntimeError('pre-buy boom')")
+        self.assertEqual(len(stats["errors"]), 1)
+        errs = [r for r in recs if r["ev"] == "error"]
+        self.assertEqual([e["at"] for e in errs],
+                         ["매수 판정 111111", "체결 조회"])
+        self.assertIn("추가 예외", errs[1]["msg"])
 
 
 if __name__ == "__main__":
