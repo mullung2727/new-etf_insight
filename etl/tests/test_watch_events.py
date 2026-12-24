@@ -524,5 +524,39 @@ class TruncatedTailTest(unittest.TestCase):
                          [(1, "start"), (2, "send")])
 
 
+class WriteFailResumeTest(unittest.TestCase):
+    def test_partial_write_then_fail_next_event_readable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "ev.jsonl"
+            log = EventLog(p, FakeClock())
+            orig_write = log._write_line
+            calls = []
+
+            def flaky(n, rec, ts=None):
+                calls.append(1)
+                if len(calls) == 1:
+                    with open(p, "a", encoding="utf-8") as f:
+                        f.write('{"ts": "13:00:00.000", "n": 999')
+                    return False
+                return orig_write(n, rec, ts=ts)
+
+            log._write_line = flaky
+            log.log("first", t="111111")
+            log.log("second", t="222222")
+            self.assertTrue(log.flush(timeout=10))
+            recs = []
+            with open(p, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        recs.append(json.loads(line))
+                    except ValueError:
+                        continue
+        self.assertEqual([r["ev"] for r in recs], ["second"])
+        self.assertEqual(recs[0]["t"], "222222")
+
+
 if __name__ == "__main__":
     unittest.main()

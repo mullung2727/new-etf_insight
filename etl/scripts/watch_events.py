@@ -255,10 +255,13 @@ class EventLog:
                         n += 1
                     else:
                         self._give_back(d)
+                        n = None
                         continue
                 ts, ev, safe = item
                 if self._write_line(n, {"ev": ev, **safe}, ts=ts):
                     n += 1
+                else:
+                    n = None
             except Exception as exc:
                 self._warn(exc)
                 n = None
