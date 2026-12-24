@@ -49,7 +49,7 @@ def _traded(clock, ts):
         return None
     return kst.replace(tzinfo=None) if clock.now().tzinfo is None else kst
 
-def _frame(tag, state, clock, raw, stats):
+def _frame(tag, state, clock, raw, stats, idx):
     try:
         msg = json.loads(raw)
         typ = msg.get("type")
@@ -68,6 +68,7 @@ def _frame(tag, state, clock, raw, stats):
             pass
     if typ == "subscriptions":
         print(f"{tag} 구독 {len(msg.get('subscribed') or [])}건 거부 {len(msg.get('rejected') or [])}건", flush=True)
+        state.alt_link(idx, True)
         return None
     if typ == "error":
         code = (msg.get("error") or {}).get("code")
@@ -75,7 +76,7 @@ def _frame(tag, state, clock, raw, stats):
         return "auth" if code == "auth-revoked" else None
     return None
 
-async def _conn(tag, state, stop, clock, tok, codes, stats):
+async def _conn(tag, state, stop, clock, tok, codes, stats, idx):
     mine = None
     while not stop.is_set():
         try:
@@ -91,10 +92,13 @@ async def _conn(tag, state, stop, clock, tok, codes, stats):
                         raw = await asyncio.wait_for(ws.recv(), 1)
                     except asyncio.TimeoutError:
                         continue
-                    if _frame(tag, state, clock, raw, stats) == "auth":
+                    if _frame(tag, state, clock, raw, stats, idx) == "auth":
                         await tok.refresh(mine)
+                        state.alt_link(idx, False)
+                        await asyncio.sleep(2)
                         break
         except Exception as exc:
+            state.alt_link(idx, False)
             stats[1] += 1
             print(f"{tag} 끊김: {type(exc).__name__} — 2초 뒤 재접속", flush=True)
             if getattr(getattr(exc, "response", None), "status_code", None) == 401:
@@ -104,7 +108,9 @@ async def _conn(tag, state, stop, clock, tok, codes, stats):
 async def _main(tag, state, stop, clock, cid, secret, codes):
     tok, stats = _Token(cid, secret), [0, 0]
     groups = [codes[i:i + 100] for i in range(0, len(codes), 100)][:2]
-    await asyncio.gather(*(_conn(tag, state, stop, clock, tok, g, stats) for g in groups))
+    for i in range(len(groups)):
+        state.alt_link(i, False)
+    await asyncio.gather(*(_conn(tag, state, stop, clock, tok, g, stats, i) for i, g in enumerate(groups)))
     print(f"{tag} 끝 체결 {stats[0]}건 재접속 {stats[1]}회", flush=True)
 
 def run(state, stop, clock, *, codes, tag="[toss]"):

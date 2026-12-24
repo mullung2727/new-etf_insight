@@ -5,6 +5,7 @@
 """
 import json
 import os
+import threading
 import unittest
 from datetime import datetime, timedelta
 from unittest.mock import patch
@@ -2574,21 +2575,111 @@ class ExtraFeedsTest(unittest.TestCase):
     def test_feed_price_triggers_buy(self):
         io = FakeIO()
         clk = FakeClock(_at(13, 5))
+        first = threading.Event()
 
         def feed(state, stop, clock):
+            n = 0
             while not stop.is_set():
                 state.update_alt("111111", 5000, clock.now())
+                n += 1
+                if n == 1:
+                    first.set()
                 stop.wait(0.05)
 
         eng = we.Engine(E, URL, [_cand("111111")], {"A": _pol(end="13:10:00")}, io, clk,
                         max_slots=5, finish_at="13:10:30", tp_price=_tp,
                         state=we.MinuteState(clk), extra_feeds=[feed])
+        orig_step = eng.step
+
+        def gated_step(now):
+            if not first.is_set():
+                self.assertTrue(first.wait(timeout=10))
+            return orig_step(now)
+
+        eng.step = gated_step
         with patch.object(we, "sse_loop", lambda *a, **k: None), \
                 patch("builtins.print"):
             stats = eng.run()
         self.assertEqual([c for c in io.calls if c[0] == "buy"],
                          [("buy", "111111", 10, 5000)])
         self.assertIsNone(stats["fatal"])
+
+    def test_default_state_ignores_stale_kiwoom(self):
+        io = FakeIO()
+        eng = we.Engine(E, URL, [_cand("111111")], {"A": _pol()}, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        extra_feeds=[lambda *a: None])
+        self.assertIsInstance(eng.state, we.MinuteState)
+        eng.state.update_alt("111111", 6000, _at(13, 5))
+        line = "data: " + json.dumps(
+            {"channel": "0B", "payload": {"item": "111111", "10": "5000", "20": "130430"}})
+        with patch("builtins.print"):
+            we.feed_line(eng.state, line)
+        self.assertEqual(eng.state.snapshot_px(), {"111111": 6000})
+
+
+class PublishTest(unittest.TestCase):
+    def test_future_tick_dropped_then_normal_ok(self):
+        clock = FakeClock(_at(13, 5))
+        st = we.MinuteState(clock)
+        st.update_alt("1", 5000, _at(13, 10))  # 5분 뒤 토스 틱
+        self.assertEqual(st.snapshot_px(), {})
+        self.assertNotIn("1", st._newest)
+        fut = "data: " + json.dumps(
+            {"channel": "0B", "payload": {"item": "1", "10": "5100", "20": "131000"}})
+        with patch("builtins.print"):
+            we.feed_line(st, fut)  # 5분 뒤 키움 틱
+        self.assertEqual(st.snapshot_px(), {})
+        self.assertNotIn("1", st._newest)
+        st.update_alt("1", 5200, _at(13, 5))
+        self.assertEqual(st.snapshot_px(), {"1": 5200})
+        ok = "data: " + json.dumps(
+            {"channel": "0B", "payload": {"item": "1", "10": "5300", "20": "130500"}})
+        with patch("builtins.print"):
+            we.feed_line(st, ok)  # 같은 초는 받아들인다
+        self.assertEqual(st.snapshot_px(), {"1": 5300})
+        self.assertEqual(st.snapshot_src(), {"1": "키움"})
+
+    def test_alt_link_down_marks_kiwoom_lag_gap(self):
+        clock = FakeClock(_at(13, 5))
+        st = we.MinuteState(clock)
+        st.alt_link(0, True)
+        st.alt_link(1, True)
+        st.update_alt("1", 5000, _at(13, 5))
+        line = "data: " + json.dumps(
+            {"channel": "0B", "payload": {"item": "1", "10": "5000", "20": "130430"}})
+        with patch("builtins.print"):
+            we.feed_line(st, line)
+        self.assertFalse(st.gap_before(_at(13, 5)))
+        st.alt_link(1, False)
+        with patch("builtins.print"):
+            we.feed_line(st, line)
+        self.assertTrue(st.gap_before(_at(13, 5)))
+
+    def test_concurrent_publish_newest_wins(self):
+        clock = FakeClock(_at(13, 5))
+        base = _at(13, 5)
+        for r in range(1000):
+            st = we.MinuteState(clock)
+            newest = 9000 + r
+
+            def old(i):
+                for k in range(5):
+                    st.publish("1", 5000 + i * 10 + k,
+                               base - timedelta(seconds=1 + i + k), "키움")
+
+            def new():
+                st.publish("1", newest, base, "토스")
+                old(9)
+
+            ths = [threading.Thread(target=old, args=(i,)) for i in range(3)]
+            ths.append(threading.Thread(target=new))
+            for th in ths:
+                th.start()
+            for th in ths:
+                th.join()
+            self.assertEqual(st.snapshot_px(), {"1": newest})
 
 
 if __name__ == "__main__":
