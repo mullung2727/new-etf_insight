@@ -1830,6 +1830,36 @@
         "channel": "discord",
         "to": "1513799139715190854"
       }
+    },
+    {
+      "id": "8b7e2c54-91d3-4f0a-b6a8-3c5d9e1f1228",
+      "name": "wide-watch",
+      "description": "Mon-Fri 08:45 start; intraday watch worker on the HIGH52 account broker :8002",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "45 8 * * 1-5",
+        "tz": "Asia/Seoul"
+      },
+      "instructionFile": "ops/batches/wide-watch.md",
+      "timeoutSeconds": 10800,
+      "runNote": "Windows Task Scheduler is authoritative.",
+      "windowsTask": {
+        "enabled": true,
+        "taskPath": "\\new-etf_insight\\",
+        "taskName": "wide-watch",
+        "xmlFile": "ops/scheduled-tasks/wide-watch.xml",
+        "runnerScript": "ops/scheduled-tasks/run-wide-watch.ps1",
+        "delivery": {
+          "kind": "discordWebhook",
+          "env": "DISCORD_WEBHOOK_URL"
+        }
+      },
+      "delivery": {
+        "mode": "announce",
+        "channel": "discord",
+        "to": "1513799139715190854"
+      }
     }
   ]
 }

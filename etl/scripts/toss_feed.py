@@ -1,43 +1,142 @@
-"""토스증권 웹소켓 국내 체결가 — 두 번째 가격. 주문·계좌 API 호출 없음."""
+"""토스증권 국내 체결가 — 두 번째 가격. 주문·계좌 API 호출 없음."""
 import asyncio
 import json
 import os
+import threading
+import time
 from datetime import datetime, time as dtime, timedelta, timezone
 import requests
+from new_etf_insight.data_paths import db_dir
 try:
     import websockets
 except ImportError:
     websockets = None
 _TOKEN_URL = "https://openapi.tossinvest.com/oauth2/token"
 _WS_URL = "wss://openapi-ws.tossinvest.com/ws/v1"
+_PRICE_URL = "https://openapi.tossinvest.com/api/v1/prices"
 _KST = timezone(timedelta(hours=9))
+_MEM = [None, None]
+_LAST = [0.0]
+_TM = threading.Lock()
+
+def _token_path():
+    return db_dir() / "toss_token.json"
+
+def _lock_for(p):
+    return p.parent / "toss_token.json.lock"
+
+def _read_file(p):
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        return d.get("token"), d.get("expires_at"), False
+    except FileNotFoundError:
+        return None, None, False
+    except (OSError, ValueError) as e:
+        print(f"[toss] 토큰 파일 읽기 실패: {type(e).__name__}", flush=True)
+        return None, None, True
+
+def _write_file(p, t, exp):
+    try:
+        tmp = p.parent / (p.name + ".tmp")
+        tmp.write_text(json.dumps({"token": t, "expires_at": exp}), encoding="utf-8")
+        os.replace(str(tmp), str(p))
+    except OSError as e:
+        print(f"[toss] 토큰 파일 쓰기 실패: {type(e).__name__}", flush=True)
+
+def _acquire(lp):
+    end = time.monotonic() + 15
+    while True:
+        try:
+            fd = os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(fd)
+            return
+        except FileExistsError:
+            try:
+                old = time.time() - os.path.getmtime(str(lp)) > 30
+            except OSError:
+                old = False
+            if old:
+                try:
+                    os.unlink(str(lp))
+                except OSError:
+                    pass
+                continue
+            if time.monotonic() >= end:
+                raise TimeoutError("toss token lock")
+            time.sleep(0.05)
+
+def _release(lp):
+    try:
+        os.unlink(str(lp))
+    except OSError:
+        pass
+
+def _fresh(exp):
+    return isinstance(exp, (int, float)) and exp - time.time() > 8 * 3600
+
+def _issue(cid, secret):
+    r = requests.post(_TOKEN_URL, data={"grant_type": "client_credentials", "client_id": cid, "client_secret": secret}, timeout=10)
+    r.raise_for_status()
+    d = r.json()
+    _LAST[0] = time.monotonic()
+    return d["access_token"], time.time() + d.get("expires_in", 86400)
+
+def _save(t, exp):
+    _MEM[0], _MEM[1] = t, exp
+    return t
+
+def _token_get(cid, secret):
+    with _TM:
+        if _MEM[0] and _fresh(_MEM[1]):
+            return _MEM[0]
+        p = _token_path()
+        t, exp, brk = _read_file(p)
+        if t and _fresh(exp):
+            return _save(t, exp)
+        if brk and _MEM[0]:
+            return _MEM[0]
+        _acquire(_lock_for(p))
+        try:
+            t, exp, brk = _read_file(p)
+            if t and _fresh(exp):
+                return _save(t, exp)
+            if brk and _MEM[0]:
+                return _MEM[0]
+            t, exp = _issue(cid, secret)
+            _write_file(p, t, exp)
+            return _save(t, exp)
+        finally:
+            _release(_lock_for(p))
+
+def _token_refresh(cid, secret, failed):
+    with _TM:
+        p = _token_path()
+        _acquire(_lock_for(p))
+        try:
+            t, exp, brk = _read_file(p)
+            if t and t != failed and isinstance(exp, (int, float)) and exp > time.time():
+                return _save(t, exp)
+            if brk and _MEM[0]:
+                return _MEM[0]
+            if time.monotonic() - _LAST[0] < 5:
+                return _MEM[0] or failed
+            t, exp = _issue(cid, secret)
+            _write_file(p, t, exp)
+            return _save(t, exp)
+        finally:
+            _release(_lock_for(p))
 
 class _Token:
-    """두 연결 공유 — 클라이언트당 1개라 Lock 으로 재발급 1번·5초 간격."""
+    """두 연결 공유 — 파일로 프로세스 간 공유, 5초 간격."""
     def __init__(self, cid, secret):
         self._cid, self._secret = cid, secret
-        self._tok, self._at = None, None
         self._lock = asyncio.Lock()
     async def get(self):
         async with self._lock:
-            if self._tok is None:
-                await self._issue()
-            return self._tok
+            return await asyncio.to_thread(_token_get, self._cid, self._secret)
     async def refresh(self, failed):
         async with self._lock:
-            if failed != self._tok:
-                return
-            if self._at is not None and asyncio.get_running_loop().time() - self._at < 5:
-                return
-            try:
-                await self._issue()
-            except Exception:
-                return
-    async def _issue(self):
-        r = await asyncio.to_thread(requests.post, _TOKEN_URL, data={"grant_type": "client_credentials", "client_id": self._cid, "client_secret": self._secret}, timeout=10)
-        r.raise_for_status()
-        self._tok = r.json()["access_token"]
-        self._at = asyncio.get_running_loop().time()
+            return await asyncio.to_thread(_token_refresh, self._cid, self._secret, failed)
 
 def _traded(clock, ts):
     try:
@@ -123,3 +222,82 @@ def run(state, stop, clock, *, codes, tag="[toss]"):
         print(f"{tag} {len(codes)}종목 중 200종목만 구독", flush=True)
         codes = codes[:200]
     asyncio.run(_main(tag, state, stop, clock, cid, secret, codes))
+
+def _poll_worker(state, stop, clock, tag, cid, secret, grp, idx, n, interval, res):
+    sess = requests.Session()
+    key = ("poll", idx)
+    url = f"{_PRICE_URL}?symbols={','.join(grp)}"
+    last, errs = {}, {}
+    tok, prev = None, None
+    nxt = time.monotonic() + idx * (interval / n)
+    while not stop.is_set():
+        d = nxt - time.monotonic()
+        if d > 0 and stop.wait(d):
+            break
+        now = time.monotonic()
+        if prev is not None:
+            res[2] = max(res[2], now - prev)
+        prev = now
+        try:
+            if tok is None:
+                tok = _token_get(cid, secret)
+            r = sess.get(url, headers={"Authorization": f"Bearer {tok}"}, timeout=3)
+            if r.status_code == 401:
+                tok = _token_refresh(cid, secret, tok)
+                res[1] += 1
+                state.alt_link(key, False)
+            elif r.status_code == 429:
+                res[1] += 1
+                state.alt_link(key, False)
+                if stop.wait(1):
+                    break
+            else:
+                r.raise_for_status()
+                for row in (r.json().get("result") or []):
+                    sym = str(row.get("symbol") or "")
+                    ts = row.get("timestamp")
+                    if not sym or ts is None:
+                        continue
+                    try:
+                        px = int(float(row.get("lastPrice")))
+                    except (TypeError, ValueError):
+                        continue
+                    if last.get(sym) == (px, ts):
+                        continue
+                    last[sym] = (px, ts)
+                    traded = _traded(clock, ts)
+                    if traded is None:
+                        continue
+                    state.update_alt(sym, px, traded)
+                res[0] += 1
+                state.alt_link(key, True)
+        except Exception as e:
+            res[1] += 1
+            state.alt_link(key, False)
+            nm = type(e).__name__
+            if now - errs.get(nm, 0) >= 10:
+                errs[nm] = now
+                print(f"{tag} 오류: {nm}", flush=True)
+        finally:
+            nxt += interval
+            if nxt < time.monotonic():
+                nxt = time.monotonic() + interval
+
+def poll(state, stop, clock, *, codes, tag="[toss-poll]", interval=0.5):
+    cid, secret = os.environ.get("TOSS_CLIENT_ID"), os.environ.get("TOSS_CLIENT_SECRET")
+    if not cid or not secret:
+        print(f"{tag} 토스 사용 안 함 — 키움만 진행", flush=True)
+        return
+    if len(codes) > 600:
+        print(f"{tag} {len(codes)}종목 중 600종목만 조회", flush=True)
+        codes = codes[:600]
+    grps = [codes[i:i + 200] for i in range(0, len(codes), 200)]
+    for i in range(len(grps)):
+        state.alt_link(("poll", i), False)
+    res = [[0, 0, 0.0] for _ in grps]
+    ths = [threading.Thread(target=_poll_worker, args=(state, stop, clock, tag, cid, secret, g, i, len(grps), interval, res[i]), daemon=True) for i, g in enumerate(grps)]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join()
+    print(f"{tag} 끝 조회 {sum(r[0] for r in res)}건 실패 {sum(r[1] for r in res)}회 최대간격 {max([r[2] for r in res] + [0.0]):.1f}s", flush=True)
