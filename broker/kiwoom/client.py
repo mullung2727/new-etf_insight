@@ -34,6 +34,8 @@ _MAX_RETRIES = int(os.getenv("KIWOOM_MAX_RETRIES", "4"))  # 429 시 추가 재�
 _BACKOFF_BASE = 0.2     # 0.2 → 0.4 → 0.8 → 1.6 지수 백오프
 _TRANSIENT_RETRIES = 2  # 조회 TR 일시 오류 재시도 횟수
 _TRANSIENT_DELAY = 0.3  # 재시도 전 대기(초)
+_AUTH_RETRIES = 3       # 인증 거부(8004/8005) 재시도 횟수
+_AUTH_DELAY = 0.5       # 재시도 전 기본 대기(초) × 시도번호
 
 
 def _throttle() -> None:
@@ -98,6 +100,7 @@ def request(
     url = f"{cfg.rest_host}{endpoint}"
     attempt = 0
     transient_attempt = 0
+    auth_attempt = 0
     cached: dict[str, Any] | None = None
     while True:
         _throttle()
@@ -115,6 +118,23 @@ def request(
             time.sleep(delay)
             attempt += 1
             continue
+
+        # 인증 거부는 주문 접수 전 단계의 거부 → ka·kt 모든 TR에서 재시도.
+        if resp.status_code == 200 and auth_attempt < _AUTH_RETRIES:
+            auth_body = resp.json()
+            auth_code = auth_body.get("return_code")
+            auth_msg = auth_body.get("return_msg", "")
+            if (auth_code == 3 or auth_code == "3") and isinstance(auth_msg, str) \
+                    and ("[8004" in auth_msg or "[8005" in auth_msg):
+                auth_delay = _AUTH_DELAY * (auth_attempt + 1)
+                logger.warning(
+                    "%s auth rejected (return_code=3) — retry %d/%d in %.2fs",
+                    api_id, auth_attempt + 1, _AUTH_RETRIES, auth_delay,
+                )
+                time.sleep(auth_delay)
+                headers["authorization"] = f"Bearer {get_token()}"
+                auth_attempt += 1
+                continue
 
         if api_id.startswith("ka") and transient_attempt < _TRANSIENT_RETRIES:
             reason: str | None = None
