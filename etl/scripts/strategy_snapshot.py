@@ -312,6 +312,8 @@ def rebound_seed_events(wl_con: sqlite3.Connection, first_date: str) -> list[dic
                 cap = _num(raw_cap)
                 if raw_date is None or cap is None:
                     continue
+                if cap <= 0:  # 미연결 정산(0)은 건너뜀
+                    continue
                 sdate = str(raw_date)
                 prior = None
                 for event in sorted(events, key=lambda e: e["date"]):
