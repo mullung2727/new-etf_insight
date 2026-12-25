@@ -260,6 +260,21 @@ class ReboundAdapterTest(unittest.TestCase):
         self.assertEqual(events[0]["note"], "리셋 전 시드")
         self.assertEqual(events[2]["note"], "msig 정산 이체")
 
+    def test_seed_events_skips_zero_settle(self):
+        con = self._wl()
+        con.execute("CREATE TABLE strategy_budget_resets(id INTEGER PRIMARY KEY,"
+                    " date TEXT, strategy TEXT, old_capital INTEGER,"
+                    " new_capital INTEGER, since TEXT, note TEXT, created_at TEXT)")
+        con.execute("INSERT INTO strategy_budget_resets"
+                    "(date, strategy, old_capital, new_capital, since, note)"
+                    " VALUES (?,?,?,?,?,?)", (D1, "rebound", 5_000_000, 6_000_000, D2, "r1"))
+        con.execute("CREATE TABLE msig_settlements(date TEXT, rebound_capital REAL)")
+        con.execute("INSERT INTO msig_settlements VALUES (?,?)", (D3, 0))
+        events = rebound_seed_events(con, D1)
+        self.assertEqual(
+            [(e["date"], e["capital"], e["since"]) for e in events],
+            [(D1, 5_000_000, D1), (D2, 6_000_000, D2)])
+
     def test_realized_check(self):
         con = self._wl()
         con.execute("CREATE TABLE rebound_positions(date TEXT, ticker TEXT,"
