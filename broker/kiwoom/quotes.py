@@ -221,3 +221,43 @@ def get_minute_chart(
         "cont_yn": res.cont_yn,
         "next_key": res.next_key,
     }
+
+
+_VI_DIRECTION = {"all": "0", "up": "1", "down": "2"}
+
+
+def get_vi_list(direction: str = "all") -> list[dict[str, Any]]:
+    """ka10054 변동성완화장치 발동 종목. 최신 발동이 먼저 온다. 첫 페이지만 읽는다."""
+    try:
+        motn_drc = _VI_DIRECTION[direction]
+    except KeyError:
+        raise ValueError(f"direction은 all/up/down 중 하나여야 함: {direction}") from None
+    res = request(
+        tr.TR_VI_LIST,
+        tr.EP_STKINFO,
+        {
+            "mrkt_tp": "000",
+            "bf_mkrt_tp": "1",
+            "stk_cd": "",
+            "motn_tp": "0",
+            "skip_stk": "000000000",
+            "trde_qty_tp": "0",
+            "min_trde_qty": "0",
+            "max_trde_qty": "0",
+            "trde_prica_tp": "0",
+            "min_trde_prica": "0",
+            "max_trde_prica": "0",
+            "motn_drc": motn_drc,
+            "stex_tp": "1",
+        },
+    )
+    rows = res.data.get("motn_stk")
+    if not isinstance(rows, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for it in rows:
+        row = dict(it)
+        if "stk_cd" in row:
+            row["stk_cd"] = _strip_code(row["stk_cd"])
+        out.append(row)
+    return out

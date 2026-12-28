@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Query
 
@@ -39,6 +39,16 @@ def get_watchlist_quotes(codes: str) -> Any:
     data = quotes.get_watchlist_quotes(code_list)
     _CACHE[key] = (now, data)
     return data
+
+
+@router.get(
+    "/vi",
+    operation_id="get_vi_list",
+    summary="변동성완화장치 발동 종목 조회 (ka10054)",
+)
+def get_vi_list(direction: Literal["all", "up", "down"] = "all") -> Any:
+    """ka10054. 변동성완화장치 발동 종목. /{symbol}보다 먼저 선언해야 한다."""
+    return quotes.get_vi_list(direction)
 
 
 @router.get(
