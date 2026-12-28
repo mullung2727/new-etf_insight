@@ -8,6 +8,7 @@ httpx.post / get_token / _config / time을 mock해 HTTP·실대기 없이 제어
 from __future__ import annotations
 
 import copy
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -33,6 +34,7 @@ class FakeResp:
 class _Base(unittest.TestCase):
     def setUp(self) -> None:
         client._last_call = 0.0  # 전역 throttle 상태 격리
+        client._WAITING.clear()
         self.sleeps: list[float] = []
         self._p = [
             patch.object(client, "_config", return_value=_Cfg()),
@@ -94,18 +96,82 @@ class TestRetryOn429(_Base):
 
 class TestThrottle(_Base):
     def test_enforces_min_interval(self):
-        # monotonic 고정 → 2번째 호출은 간격 0 → MIN_INTERVAL 만큼 sleep
-        with patch.object(client.time, "monotonic", return_value=1000.0), \
+        # 가짜 시계 + Condition.wait 모방 → 2번째 호출은 MIN_INTERVAL 만큼 대기
+        now = [1000.0]
+        waits: list = []
+
+        def fake_wait(timeout=None):
+            waits.append(timeout)
+            if timeout:
+                now[0] += timeout
+
+        with patch.object(client.time, "monotonic", side_effect=lambda: now[0]), \
+             patch.object(client._RATE_COND, "wait", side_effect=fake_wait), \
              patch.object(client.httpx, "post", return_value=FakeResp(200)):
-            client.request("ka10001", "/ep", {})   # 1st: 간격 무한대 → sleep 없음
+            client.request("ka10001", "/ep", {})   # 1st: 간격 무한대 → 대기 없음
             client.request("ka10001", "/ep", {})   # 2nd: 간격 0 → throttle
-        self.assertIn(client._MIN_INTERVAL, self.sleeps)
+        self.assertIn(client._MIN_INTERVAL, waits)
 
     def test_first_call_no_throttle(self):
         with patch.object(client.time, "monotonic", return_value=5000.0), \
+             patch.object(client._RATE_COND, "wait") as mock_wait, \
              patch.object(client.httpx, "post", return_value=FakeResp(200)):
             client.request("ka10001", "/ep", {})
         self.assertEqual(self.sleeps, [])          # 첫 콜은 대기 없음
+        mock_wait.assert_not_called()
+
+    def test_order_jumps_queue(self):
+        with patch.object(client, "_MIN_INTERVAL", 0.1):
+            client._last_call = client.time.monotonic()
+            passed: list[str] = []
+            stamps: dict[str, float] = {}
+
+            def run(name: str, is_order: bool) -> None:
+                client._throttle(is_order)
+                passed.append(name)
+                stamps[name] = client.time.monotonic()
+
+            def wait_for_queued(n: int) -> None:
+                for _ in range(400):  # 최대 2초
+                    if len(client._WAITING) >= n:
+                        return
+                    threading.Event().wait(0.005)
+
+            queries = []
+            for i in range(3):
+                t = threading.Thread(target=run, args=(f"q{i}", False), daemon=True)
+                queries.append(t)
+                t.start()
+                wait_for_queued(i + 1)
+            order = threading.Thread(target=run, args=("order", True), daemon=True)
+            order.start()
+            for t in queries + [order]:
+                t.join(5)
+            self.assertEqual(len(passed), 4)
+            self.assertEqual(passed[0], "order")
+            self.assertEqual(passed[1:], ["q0", "q1", "q2"])
+            for a, b in zip(passed, passed[1:]):
+                self.assertGreaterEqual(stamps[b] - stamps[a], 0.08)
+            self.assertEqual(client._WAITING, [])
+
+    def test_wait_error_cleans_up(self):
+        client._last_call = client.time.monotonic()
+        with patch.object(client._RATE_COND, "wait", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                client._throttle()
+        self.assertEqual(client._WAITING, [])
+        client._last_call = 0.0
+        client._throttle()
+        self.assertEqual(client._WAITING, [])
+
+    def test_order_flag_by_api_id(self):
+        cases = [("kt10000", True), ("ust20000", True),
+                 ("kt00007", False), ("ust21070", False)]
+        for api_id, expected in cases:
+            with patch.object(client, "_throttle") as mock_throttle, \
+                 patch.object(client.httpx, "post", return_value=FakeResp(200)):
+                client.request(api_id, "/ep", {})
+            mock_throttle.assert_called_once_with(expected)
 
 
 class TestTransientRetry(_Base):
