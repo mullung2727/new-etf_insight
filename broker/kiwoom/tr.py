@@ -26,6 +26,7 @@ TR_WATCHLIST_QUOTE = "ka10095"  # 관심종목정보요청 (복수종목 일괄�
 TR_STOCK_STATUS = "ka10100"  # 종목정보 조회 (감리구분·투자유의·종목상태·상장일) → EP_STKINFO
 TR_INVESTOR_SUM = "ka10061"  # 종목별투자자기관별합계요청 → EP_STKINFO
 TR_THEME_GROUP = "ka90001"   # 테마그룹별요청 → EP_THEME
+TR_VI_LIST = "ka10054"      # 변동성완화장치발동종목요청 → EP_STKINFO
 
 # --- Account (계좌) ---
 TR_BALANCE = "kt00018"      # 계좌평가잔고내역요청 → EP_ACNT
