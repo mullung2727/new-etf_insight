@@ -4251,5 +4251,113 @@ class StepTickerTest(unittest.TestCase):
                 self.assertIsNone(we._step_ticker(bad))
 
 
+# --- 아래: 주문 알림 종목 필터 ---
+
+
+class OrderPokeFilterTest(unittest.TestCase):
+    """주문 알림("00") 종목 필터 — 내 후보 알림에만 조회 신호."""
+
+    @staticmethod
+    def _feed(st, payload):
+        we.feed_line(st, "data: " + json.dumps({"channel": "00", "payload": payload}))
+
+    def test_mine_none_pokes_all(self):
+        st = we.WatchState()
+        self.assertIsNone(st.mine)
+        for payload in ({"9001": "A999999"}, {"9001": "A005930"}, {},
+                        {"9001": ""}, None):
+            with self.subTest(payload=payload):
+                self._feed(st, payload)
+                self.assertTrue(st.take_poke())
+
+    def test_mine_pokes_own_forms(self):
+        st = we.WatchState()
+        st.mine = {"005930"}
+        for code in ("A005930", "005930", "005930_AL"):
+            with self.subTest(code=code):
+                self._feed(st, {"9001": code})
+                self.assertTrue(st.take_poke())
+
+    def test_mine_ignores_foreign(self):
+        st = we.WatchState()
+        st.mine = {"005930"}
+        for code in ("A999999", "999999", "999999_AL"):
+            with self.subTest(code=code):
+                self._feed(st, {"9001": code})
+                self.assertFalse(st.take_poke())
+
+    def test_unknown_ticker_pokes(self):
+        st = we.WatchState()
+        st.mine = {"005930"}
+        for payload in ({}, {"9001": None}, {"9001": ""}, {"9001": "  "},
+                        {"9001": "12345"}, {"9001": "1234567"},
+                        {"9001": "A1234567"}, None, [], "x"):
+            with self.subTest(payload=payload):
+                self._feed(st, payload)
+                self.assertTrue(st.take_poke())
+        we.feed_line(st, "data: " + json.dumps({"channel": "00"}))  # payload 키 없음
+        self.assertTrue(st.take_poke())
+
+    def test_alnum_code(self):
+        st = we.WatchState()
+        st.mine = {"0126Z0"}
+        self._feed(st, {"9001": "A0126Z0"})
+        self.assertTrue(st.take_poke())
+        st.mine = {"005930"}
+        self._feed(st, {"9001": "A0126Z0"})
+        self.assertFalse(st.take_poke())
+
+
+class EngineMineTest(unittest.TestCase):
+    """Engine 은 후보 dict 를 상태와 공유 — 늦게 추가된 후보 알림도 조회."""
+
+    def _eng(self):
+        return we.Engine(E, URL, [_cand("005930")], {"A": _pol()}, FakeIO(),
+                         FakeClock(_at(13, 5)),
+                         max_slots=5, finish_at="13:50:00", tp_price=_tp)
+
+    def test_mine_is_cands(self):
+        eng = self._eng()
+        self.assertIs(eng.state.mine, eng.cands)
+
+    def test_late_cand_pokes(self):
+        eng = self._eng()
+        line = "data: " + json.dumps({"channel": "00", "payload": {"9001": "A123456"}})
+        we.feed_line(eng.state, line)
+        self.assertFalse(eng.state.take_poke())
+        eng.cands["123456"] = _cand("123456")
+        we.feed_line(eng.state, line)
+        self.assertTrue(eng.state.take_poke())
+
+
+class ForeignPokeRefreshTest(unittest.TestCase):
+    """남의 종목 알림은 조회 안 함 — 정기 간격(30초)이 지나면 조회."""
+
+    def test_foreign_no_query_until_interval(self):
+        io = FakeIO()
+        eng = we.Engine(E, URL, [_cand("005930")], {"A": _pol()}, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        t0 = _at(13, 5)
+        eng.step(t0)
+        n = [0]
+        orig = io.fills
+
+        def counting(side):
+            n[0] += 1
+            return orig(side)
+
+        io.fills = counting
+        we.feed_line(eng.state, "data: " + json.dumps(
+            {"channel": "00", "payload": {"9001": "A999999"}}))
+        eng._refresh(t0 + timedelta(seconds=10))
+        self.assertEqual(n[0], 0)
+        self.assertFalse(eng._fresh)
+        self.assertEqual(eng.last_fill_check, t0)
+        eng._refresh(t0 + timedelta(seconds=31))
+        self.assertGreater(n[0], 0)
+        self.assertTrue(eng._fresh)
+
+
 if __name__ == "__main__":
     unittest.main()

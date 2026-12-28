@@ -161,6 +161,8 @@ class Clock:
 class WatchState:
     """SSE 스레드 → 메인 루프 공유 상태."""
 
+    mine = None  # 내 종목 모음. None 이면 모든 주문 알림에 조회.
+
     def __init__(self):
         self._lock = threading.Lock()
         self.last_px: dict[str, int] = {}
@@ -518,6 +520,19 @@ class LateOpens:
                 print(f"{self._tag} 제외(시가 없음) {t}", flush=True)
 
 
+def _order_ticker(payload) -> str | None:
+    """주문 알림 payload → 6자 종목코드. "A005930"·"005930_AL" → "005930". 모르면 None."""
+    if not isinstance(payload, dict):
+        return None
+    v = payload.get("9001")
+    if v is None:
+        return None
+    s = str(v).strip().split("_", 1)[0]
+    if len(s) == 7 and s.startswith("A"):
+        s = s[1:]
+    return s if len(s) == 6 else None
+
+
 def feed_line(state: WatchState, line: str) -> None:
     """SSE 한 줄 반영. 0B=현재가 저장, 00=체결 조회 신호. 모르는 줄은 무시."""
     s = (line or "").strip()
@@ -530,6 +545,9 @@ def feed_line(state: WatchState, line: str) -> None:
     if not isinstance(msg, dict):
         return
     if msg.get("channel") == "00":
+        t = _order_ticker(msg.get("payload"))
+        if t is not None and state.mine is not None and t not in state.mine:
+            return
         state.set_poke()
         return
     if msg.get("channel") != "0B":
@@ -805,6 +823,7 @@ class Engine:
             self.state = MinuteState(clock)
         else:
             self.state = WatchState()
+        self.state.mine = self.cands  # 같은 dict 공유 — 늦게 추가된 후보도 바로 반영
         self._late = late
         self._extra_feeds = list(extra_feeds or [])
         self.slots_full = False
