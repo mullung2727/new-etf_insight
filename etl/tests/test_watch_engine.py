@@ -4291,7 +4291,9 @@ class OrderPokeFilterTest(unittest.TestCase):
         st.mine = {"005930"}
         for payload in ({}, {"9001": None}, {"9001": ""}, {"9001": "  "},
                         {"9001": "12345"}, {"9001": "1234567"},
-                        {"9001": "A1234567"}, None, [], "x"):
+                        {"9001": "A1234567"}, {"9001": "??????"},
+                        {"9001": [1234]}, {"9001": 123456},
+                        {"9001": "가나마바사아"}, None, [], "x"):
             with self.subTest(payload=payload):
                 self._feed(st, payload)
                 self.assertTrue(st.take_poke())
@@ -4318,7 +4320,9 @@ class EngineMineTest(unittest.TestCase):
 
     def test_mine_is_cands(self):
         eng = self._eng()
-        self.assertIs(eng.state.mine, eng.cands)
+        self.assertIn("005930", eng.state.mine)
+        eng.cands["123456"] = _cand("123456")
+        self.assertIn("123456", eng.state.mine)
 
     def test_late_cand_pokes(self):
         eng = self._eng()
@@ -4328,6 +4332,20 @@ class EngineMineTest(unittest.TestCase):
         eng.cands["123456"] = _cand("123456")
         we.feed_line(eng.state, line)
         self.assertTrue(eng.state.take_poke())
+
+    def test_empty_cands_ledger(self):
+        io = FakeIO(rows=[_row("111111", src="A", ord1="X1"),
+                          _row("222222", src="Z", ord1="X2"),
+                          _row("333333", src="A", ord1=None)])
+        eng = we.Engine(E, URL, [], {"A": _pol()}, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        for code, want in (("A111111", True), ("A222222", False),
+                           ("A333333", False)):
+            with self.subTest(code=code):
+                we.feed_line(eng.state, "data: " + json.dumps(
+                    {"channel": "00", "payload": {"9001": code}}))
+                self.assertEqual(eng.state.take_poke(), want)
 
 
 class ForeignPokeRefreshTest(unittest.TestCase):

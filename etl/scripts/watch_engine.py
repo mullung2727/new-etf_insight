@@ -23,6 +23,7 @@ late=늦은 후보 수집기(LateOpens) 주입 가능. LateOpens 는 fetch(ticke
 """
 from __future__ import annotations
 
+import collections
 import json
 import queue
 import threading
@@ -525,12 +526,12 @@ def _order_ticker(payload) -> str | None:
     if not isinstance(payload, dict):
         return None
     v = payload.get("9001")
-    if v is None:
+    if not isinstance(v, str):
         return None
-    s = str(v).strip().split("_", 1)[0]
+    s = v.strip().split("_", 1)[0]
     if len(s) == 7 and s.startswith("A"):
         s = s[1:]
-    return s if len(s) == 6 else None
+    return s if len(s) == 6 and s.isascii() and s.isalnum() else None
 
 
 def feed_line(state: WatchState, line: str) -> None:
@@ -823,7 +824,10 @@ class Engine:
             self.state = MinuteState(clock)
         else:
             self.state = WatchState()
-        self.state.mine = self.cands  # 같은 dict 공유 — 늦게 추가된 후보도 바로 반영
+        # 재시작하면 오늘 낸 주문 종목이 후보에 없을 수 있다. 늦은 후보는 cands 공유로 바로 반영.
+        _ledger = {t: r for t, r in rows.items()
+                   if r.get("src") in self._policies and r.get("ord1")}
+        self.state.mine = collections.ChainMap(self.cands, _ledger)
         self._late = late
         self._extra_feeds = list(extra_feeds or [])
         self.slots_full = False
