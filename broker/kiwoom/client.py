@@ -126,6 +126,7 @@ def request(
         try:
             resp = httpx.post(url, json=body or {}, headers=headers, timeout=15.0)
         except httpx.HTTPError as exc:
+            logger.info("%s transport error wait=%.2fs resp=%.2fs", api_id, _t1 - _t0, time.monotonic() - _t1)
             raise KiwoomError(f"{api_id} request failed: {exc}") from exc
         logger.info("%s HTTP %s wait=%.2fs resp=%.2fs", api_id, resp.status_code, _t1 - _t0, time.monotonic() - _t1)
 

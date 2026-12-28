@@ -105,12 +105,13 @@ class TestThrottle(_Base):
             if timeout:
                 now[0] += timeout
 
-        with patch.object(client.time, "monotonic", side_effect=lambda: now[0]), \
+        with patch.object(client, "_MIN_INTERVAL", 0.5), \
+             patch.object(client.time, "monotonic", side_effect=lambda: now[0]), \
              patch.object(client._RATE_COND, "wait", side_effect=fake_wait), \
              patch.object(client.httpx, "post", return_value=FakeResp(200)):
             client.request("ka10001", "/ep", {})   # 1st: 간격 무한대 → 대기 없음
             client.request("ka10001", "/ep", {})   # 2nd: 간격 0 → throttle
-        self.assertIn(client._MIN_INTERVAL, waits)
+        self.assertIn(0.5, waits)
 
     def test_first_call_no_throttle(self):
         with patch.object(client.time, "monotonic", return_value=5000.0), \
@@ -122,7 +123,7 @@ class TestThrottle(_Base):
 
     def test_order_jumps_queue(self):
         with patch.object(client, "_MIN_INTERVAL", 0.1):
-            client._last_call = client.time.monotonic()
+            client._last_call = client.time.monotonic() + 60
             passed: list[str] = []
             stamps: dict[str, float] = {}
 
@@ -145,6 +146,11 @@ class TestThrottle(_Base):
                 wait_for_queued(i + 1)
             order = threading.Thread(target=run, args=("order", True), daemon=True)
             order.start()
+            wait_for_queued(4)
+            self.assertEqual(len(client._WAITING), 4)
+            with client._RATE_COND:
+                client._last_call = client.time.monotonic()
+                client._RATE_COND.notify_all()
             for t in queries + [order]:
                 t.join(5)
             self.assertEqual(len(passed), 4)
