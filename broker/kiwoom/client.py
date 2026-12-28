@@ -7,6 +7,7 @@ header pair, echoed back in the response headers.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import os
 import threading
@@ -26,9 +27,12 @@ _cfg: Config | None = None
 # ── Rate limit 방어 ────────────────────────────────────────────────────────────
 # 모든 TR(quote/order/잔고/청산)이 request()를 통과 → 여기 limiter 하나로 전 소비자
 # (배치·청산워커·broker-web)의 Kiwoom 콜을 합산 제어. broker 단일 프로세스라 모듈 전역.
-_RATE_LOCK = threading.Lock()
+_RATE_COND: threading.Condition = threading.Condition()
+_WAITING: list[tuple[int, int]] = []
+_SEQ = itertools.count()
 # Kiwoom mock 한도(초당 요청수)가 빡빡 → 간격을 한도 아래로. KIWOOM_MIN_INTERVAL로 조정.
-_MIN_INTERVAL = float(os.getenv("KIWOOM_MIN_INTERVAL", "0.3"))  # 0.3s≈3.3/s
+# 초당 3회 근처에서 429가 몰렸다.
+_MIN_INTERVAL = float(os.getenv("KIWOOM_MIN_INTERVAL", "0.5"))  # 0.5s = 2/s
 _last_call = 0.0        # 직전 호출 monotonic ts
 _MAX_RETRIES = int(os.getenv("KIWOOM_MAX_RETRIES", "4"))  # 429 시 추가 재시도
 _BACKOFF_BASE = 0.2     # 0.2 → 0.4 → 0.8 → 1.6 지수 백오프
@@ -36,16 +40,29 @@ _TRANSIENT_RETRIES = 2  # 조회 TR 일시 오류 재시도 횟수
 _TRANSIENT_DELAY = 0.3  # 재시도 전 대기(초)
 _AUTH_RETRIES = 3       # 인증 거부(8004/8005) 재시도 횟수
 _AUTH_DELAY = 0.5       # 재시도 전 기본 대기(초) × 시도번호
+_ORDER_TRS = ("kt1000", "ust2000")  # 주문·정정·취소 TR 접두사
 
 
-def _throttle() -> None:
+def _throttle(order: bool = False) -> None:
     """프로세스 전역 최소 호출간격 보장 — 429 사전 예방."""
     global _last_call
-    with _RATE_LOCK:
-        wait = _MIN_INTERVAL - (time.monotonic() - _last_call)
-        if wait > 0:
-            time.sleep(wait)
-        _last_call = time.monotonic()
+    with _RATE_COND:
+        ticket = (0 if order else 1, next(_SEQ))
+        _WAITING.append(ticket)
+        try:
+            while True:
+                if ticket != min(_WAITING):
+                    _RATE_COND.wait()
+                    continue
+                wait = _MIN_INTERVAL - (time.monotonic() - _last_call)
+                if wait > 0:
+                    _RATE_COND.wait(wait)
+                    continue
+                _last_call = time.monotonic()
+                break
+        finally:
+            _WAITING.remove(ticket)
+            _RATE_COND.notify_all()
 
 
 def _retry_after(resp: httpx.Response) -> float | None:
@@ -103,11 +120,14 @@ def request(
     auth_attempt = 0
     cached: dict[str, Any] | None = None
     while True:
-        _throttle()
+        _t0 = time.monotonic()
+        _throttle(api_id.startswith(_ORDER_TRS))
+        _t1 = time.monotonic()
         try:
             resp = httpx.post(url, json=body or {}, headers=headers, timeout=15.0)
         except httpx.HTTPError as exc:
             raise KiwoomError(f"{api_id} request failed: {exc}") from exc
+        logger.info("%s HTTP %s wait=%.2fs resp=%.2fs", api_id, resp.status_code, _t1 - _t0, time.monotonic() - _t1)
 
         if resp.status_code == 429 and attempt < _MAX_RETRIES:
             delay = _retry_after(resp) or _BACKOFF_BASE * (2 ** attempt)

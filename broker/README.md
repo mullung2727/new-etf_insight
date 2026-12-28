@@ -41,7 +41,7 @@ credentials, `uv sync`, then `uv run python server.py`.
 - 원리상으로는 env 키로 키움 endpoint 를 직접 호출해도 매매·조회가 된다. 포트는 **키움 호출을 broker 서버 한 곳에 모아둔 구조**라서 생긴다
 - 한 곳에 모아서 하는 일
   - 토큰 발급·갱신
-  - 호출 간격 제한 (`KIWOOM_MIN_INTERVAL`, 0.3초). 청산 워커와 주문 배치가 동시에 돌아도 한 줄로 세운다
+  - 호출 간격 제한 (`KIWOOM_MIN_INTERVAL`, 0.5초·초당 2회). 청산 워커와 주문 배치가 동시에 돌아도 한 줄로 세운다. 주문·정정·취소는 기다리는 조회보다 먼저
   - 주문 가드 (`MAX_ORDER_AMOUNT`), 주문·체결 기록, 투자노트 자동 연결
 - 매매 배치(`etl/scripts/*`)의 주문·잔고·시세 함수는 키움이 아니라 **broker 에 HTTP 로 요청**한다 (`--broker-url`). 그래서 broker 가 떠 있어야 매매가 된다
 - broker 프로세스 하나는 **계좌 하나**만 다룬다 (기동 시 `load_config()` 가 앱키·계좌를 고정). 계좌가 늘면 broker 를 포트를 달리해 하나 더 띄운다
