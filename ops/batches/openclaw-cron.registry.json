@@ -1860,6 +1860,36 @@
         "channel": "discord",
         "to": "1513799139715190854"
       }
+    },
+    {
+      "id": "f6ba2475-c09d-49e4-8115-964920b4d507",
+      "name": "vi-watch",
+      "description": "Mon-Fri 08:50 start; small-size halt watch worker with orders on the existing account broker :8001, market data from :8002",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "50 8 * * 1-5",
+        "tz": "Asia/Seoul"
+      },
+      "instructionFile": "ops/batches/vi-watch.md",
+      "timeoutSeconds": 10800,
+      "runNote": "Windows Task Scheduler is authoritative.",
+      "windowsTask": {
+        "enabled": true,
+        "taskPath": "\\new-etf_insight\\",
+        "taskName": "vi-watch",
+        "xmlFile": "ops/scheduled-tasks/vi-watch.xml",
+        "runnerScript": "ops/scheduled-tasks/run-vi-watch.ps1",
+        "delivery": {
+          "kind": "discordWebhook",
+          "env": "DISCORD_WEBHOOK_URL"
+        }
+      },
+      "delivery": {
+        "mode": "announce",
+        "channel": "discord",
+        "to": "1513799139715190854"
+      }
     }
   ]
 }
