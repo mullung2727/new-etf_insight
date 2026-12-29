@@ -72,6 +72,8 @@ REFRESH_FAIL_QUIT_S = 300.0
 SSE_CHANNELS = "0B,00"
 FEED_GAP_S = 3.0  # 전 종목 합친 틱이 이만큼 비면 수신 공백 (정상 ≤0.5초)
 # 3초 넘게 늦은 체결도 공백으로 본다
+FEE = 0.00015  # strategy_snapshot 과 같은 값
+SELL_TAX = 0.0020  # strategy_snapshot 과 같은 값
 
 
 @dataclass(frozen=True)
@@ -1476,10 +1478,6 @@ class Engine:
         """정리 문구 (가장 이른 정리 시각 + " 정리"). 정리 없음이면 "정리"."""
         return f"{self._close_hh}시 정리" if self._close_hh is not None else "정리"
 
-    def _close_compact(self) -> str:
-        """붙인 정리 문구 (위에서 공백 뺌). 정리 없음이면 "정리"."""
-        return f"{self._close_hh}시정리" if self._close_hh is not None else "정리"
-
     def _after_phrase(self, src: str) -> str:
         """정리 지난 뒤 시장가 문구 (그 src 정리 시각 + "후"). 정리 시각 없으면 "정리후"."""
         hms = self._policies[src].close_at
@@ -2132,6 +2130,31 @@ class Engine:
             self._notify(headline(HEADLINE_WARN, "데이트레이딩", self._alert_stage,
                                   f"{hhmm} 보유 잔량 {len(left)}종목", body=body))
 
+    def _settle(self) -> list[dict]:
+        """당일 정산 — 원장 매수체결 행마다 매도기준 손익 추정."""
+        out = []
+        for r in self._io.day_rows() or []:
+            if r.get("src") not in self._policies or not r.get("ord1"):
+                continue
+            bq = r.get("fq1") or 0
+            if bq <= 0:
+                continue
+            bp = r.get("fp1")
+            sq = r.get("sell_qty") or 0
+            sp = r.get("sell_px")
+            if sq == 0:
+                pnl, pct = 0, 0.0
+            elif not bp or not sp:
+                pnl, pct = None, None
+            else:
+                pnl = int(round(sq * sp * (1 - FEE - SELL_TAX) - sq * bp * (1 + FEE)))
+                pct = pnl / (sq * bp) * 100
+            t = r.get("ticker")
+            name = r.get("name") or (self.cands.get(t) or {}).get("name") or t
+            out.append({"ticker": t, "name": name, "bq": bq, "bp": bp, "sq": sq,
+                        "sp": sp, "pnl": pnl, "pct": pct, "left": max(0, bq - sq)})
+        return out
+
     def _ticker_label(self, t: str) -> str:
         lb = self._label.get((self.cands.get(t) or {}).get("src"))
         return f"{t}[{lb}]" if lb else t
@@ -2139,25 +2162,62 @@ class Engine:
     def _summarize(self) -> None:
         s = self.stats
         ordered = s["ordered"]
-        filled = sorted(s["filled"])
-        tps = sorted(s["tp_tickers"])
-        closed = s["closed"]
         errs = s["errors"]
         lines = [f"{self._tag} {self.E}",
                  f"후보 {self.ncand} · 감시 {len(self.cands)}종목"
                  + (f" ({','.join(self._ticker_label(t) for t in sorted(self.cands))})" if self.cands else ""),
-                 f"주문 {len(ordered)}종목" + (f" ({','.join(self._ticker_label(t) for t in ordered)})" if ordered else ""),
-                 f"체결 {len(filled)}종목" + (f" ({','.join(self._ticker_label(t) for t in filled)})" if filled else ""),
-                 f"익절 {s['tp_n']}건" + (f" ({','.join(self._ticker_label(t) for t in tps)})" if tps else ""),
-                 f"{self._close_phrase()} {len(closed)}종목" + (f" ({','.join(self._ticker_label(t) for t in closed)})" if closed else ""),
-                 f"자리 {self._max_slots} 도달: {'예' if s['slots3'] else '아니오'}"]
+                 f"주문 {len(ordered)}종목" + (f" ({','.join(self._ticker_label(t) for t in ordered)})" if ordered else "")]
+        try:
+            rows = self._settle()
+        except Exception as exc:
+            rows = None
+            lines.append(f"정산 계산 실패: {exc!r}")
+            result = "정산 계산 실패"
+        if rows is None:
+            pass
+        elif not rows:
+            result = "매매 없음" if not ordered else f"주문 {len(ordered)}·체결 없음"
+        else:
+            total = sum(r["pnl"] for r in rows if r["pnl"] is not None)
+            cost = sum(r["sq"] * r["bp"] for r in rows
+                       if r["pnl"] is not None and r["sq"] and r["bp"])
+            nsold = sum(1 for r in rows if r["sq"] > 0)
+            nbad = sum(1 for r in rows if r["pnl"] is None)
+            nhold = sum(1 for r in rows if r["left"] > 0)
+            for r in rows:
+                tl = self._ticker_label(r["ticker"])
+                bp_s = f"{r['bp']:,.0f}" if r["bp"] else "?"
+                if r["sq"] == 0:
+                    line = f"{r['name']}({tl}) {r['bq']:,}주 {bp_s} → 미매도"
+                elif r["pnl"] is None:
+                    sp_s = f"{r['sp']:,.0f}" if r["sp"] else "?"
+                    line = f"{r['name']}({tl}) {r['bq']:,}주 {bp_s} → {sp_s} · 손익 계산불가"
+                else:
+                    line = (f"{r['name']}({tl}) {r['bq']:,}주 {bp_s} → {r['sp']:,.0f} "
+                            f"· {r['pnl']:+,}원 ({r['pct']:+.2f}%)")
+                if r["left"] > 0:
+                    line += f" · 남은 {r['left']:,}주"
+                lines.append(line)
+            if cost > 0:
+                pct = total / cost * 100
+                lines.append(f"합계 약 {total:+,}원 (매수금의 {pct:+.1f}%, 수수료·세금 뺀 추정)")
+            else:
+                lines.append(f"합계 약 {total:+,}원 (수수료·세금 뺀 추정)")
+            result = f"정산 약 {total:+,}원"
+            if cost > 0:
+                result += f" (매수금의 {total / cost * 100:+.1f}%)"
+            result += f" · {nsold}종목"
+            if nbad:
+                result += f"·계산불가 {nbad}"
+            if nhold:
+                result += f"·보유 {nhold}종목"
+        if errs:
+            result += f"·오류 {len(errs)}"
+        lines.append(f"자리 {self._max_slots} 도달: {'예' if s['slots3'] else '아니오'}")
         if s["leftover"]:
             lines.append("잔량: " + ", ".join(f"{t} {q}주" for t, q in s["leftover"]))
         lines += [f"오류: {e}" for e in errs]
-        result = (f"주문 {len(ordered)}·체결 {len(filled)}·익절 {s['tp_n']}·{self._close_compact()} {len(closed)}"
-                  + (f"·자리{self._max_slots}" if s["slots3"] else "")
-                  + (f"·오류 {len(errs)}" if errs else ""))
-        mark = HEADLINE_WARN if (errs or s["leftover"]) else HEADLINE_OK
+        mark = HEADLINE_WARN if (rows is None or errs or s["leftover"]) else HEADLINE_OK
         body = "\n".join(lines)
         print(body, flush=True)
         self._notify(headline(mark, "데이트레이딩", self._stage, result, body=body))
