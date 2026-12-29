@@ -2136,10 +2136,12 @@ class Engine:
         for r in self._io.day_rows() or []:
             if r.get("src") not in self._policies or not r.get("ord1"):
                 continue
-            bq = r.get("fq1") or 0
+            bq, bp = buy_fill(r, self.bf)
+            if bq == 0:
+                bq = r.get("fq1") or 0
+                bp = r.get("fp1")
             if bq <= 0:
                 continue
-            bp = r.get("fp1")
             sq = r.get("sell_qty") or 0
             sp = r.get("sell_px")
             if sq == 0:
@@ -2217,7 +2219,8 @@ class Engine:
         if s["leftover"]:
             lines.append("잔량: " + ", ".join(f"{t} {q}주" for t, q in s["leftover"]))
         lines += [f"오류: {e}" for e in errs]
-        mark = HEADLINE_WARN if (rows is None or errs or s["leftover"]) else HEADLINE_OK
+        mark = HEADLINE_WARN if (rows is None or errs or s["leftover"]
+                                or (rows and any(r["pnl"] is None for r in rows))) else HEADLINE_OK
         body = "\n".join(lines)
         print(body, flush=True)
         self._notify(headline(mark, "데이트레이딩", self._stage, result, body=body))
