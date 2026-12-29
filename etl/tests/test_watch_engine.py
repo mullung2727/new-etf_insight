@@ -4377,5 +4377,123 @@ class ForeignPokeRefreshTest(unittest.TestCase):
         self.assertTrue(eng._fresh)
 
 
+class SettleTest(unittest.TestCase):
+    def test_pnl_close_to_expected(self):
+        notified = []
+        io = FakeIO(rows=[
+            _row("111111", name="가나", fq1=100, fp1=10000.0,
+                 sell_qty=100, sell_px=10500.0),
+            _row("222222", name="다라", fq1=200, fp1=5000.0,
+                 sell_qty=200, sell_px=4700.0),
+        ])
+        policies = {"A": _pol()}
+        eng = we.Engine(E, URL, [_cand("111111", "A", name="가나"),
+                                 _cand("222222", "A", name="다라")],
+                        policies, io, FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp,
+                        notify=notified.append)
+        rows = {r["ticker"]: r for r in eng._settle()}
+        self.assertEqual(len(rows), 2)
+        self.assertLessEqual(abs(rows["111111"]["pnl"] - 47592), 1)
+        self.assertLessEqual(abs(rows["222222"]["pnl"] - (-62171)), 1)
+        eng._summarize()
+        self.assertEqual(len(notified), 1)
+        msg = notified[0]
+        first = msg.splitlines()[0]
+        total = sum(r["pnl"] for r in rows.values())
+        cost = sum(r["sq"] * r["bp"] for r in rows.values()
+                   if r["pnl"] is not None)
+        pct = total / cost * 100
+        self.assertLessEqual(abs(total - (-14579)), 1)
+        self.assertIn(f"{total:+,}", first)
+        self.assertIn(f"(매수금의 {pct:+.1f}%)", first)
+        self.assertIn("2종목", first)
+        self.assertIn("가나", msg)
+        self.assertIn("다라", msg)
+        self.assertIn(
+            f"합계 약 {total:+,}원 (매수금의 {pct:+.1f}%, 수수료·세금 뺀 추정)",
+            msg)
+
+
+class SettleEmptyTest(unittest.TestCase):
+    def test_no_fill_no_order_reports_none(self):
+        notified = []
+        io = FakeIO()
+        eng = we.Engine(E, URL, [_cand("111111")], {"A": _pol()}, io,
+                        FakeClock(_at(13, 5)), max_slots=5, finish_at="13:50:00",
+                        tp_price=_tp, notify=notified.append)
+        eng._summarize()
+        self.assertEqual(len(notified), 1)
+        self.assertIn("매매 없음", notified[0].splitlines()[0])
+
+
+class SettlePartialTest(unittest.TestCase):
+    def test_partial_sell_only_sold_pnl_and_leftover(self):
+        notified = []
+        io = FakeIO(rows=[_row("111111", name="부분종목", fq1=100, fp1=5000,
+                               sell_qty=40, sell_px=5500)])
+        eng = we.Engine(E, URL, [_cand("111111", name="부분종목")],
+                        {"A": _pol()}, io,
+                        FakeClock(_at(13, 5)), max_slots=5, finish_at="13:50:00",
+                        tp_price=_tp, notify=notified.append)
+        rows = eng._settle()
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        exp = int(round(40 * 5500 * (1 - we.FEE - we.SELL_TAX)
+                        - 40 * 5000 * (1 + we.FEE)))
+        self.assertEqual(r["pnl"], exp)
+        self.assertEqual(r["left"], 60)
+        eng._summarize()
+        msg = notified[0]
+        self.assertIn("남은 60주", msg)
+        self.assertIn("보유 1종목", msg.splitlines()[0])
+
+
+class SettleMissingPxTest(unittest.TestCase):
+    def test_sell_px_none_reports_uncomputable(self):
+        notified = []
+        io = FakeIO(rows=[_row("111111", name="미확인종목", fq1=10, fp1=5000,
+                               sell_qty=10, sell_px=None)])
+        eng = we.Engine(E, URL, [_cand("111111", name="미확인종목")],
+                        {"A": _pol()}, io,
+                        FakeClock(_at(13, 5)), max_slots=5, finish_at="13:50:00",
+                        tp_price=_tp, notify=notified.append)
+        rows = eng._settle()
+        self.assertIsNone(rows[0]["pnl"])
+        eng._summarize()  # 예외 없이
+        self.assertIn("계산불가", notified[0])
+
+
+class SettleFailTest(unittest.TestCase):
+    def test_day_rows_error_still_notifies(self):
+        notified = []
+        io = FakeIO(rows=[_row("111111", fq1=10, fp1=5000)])
+        eng = we.Engine(E, URL, [_cand("111111")], {"A": _pol()}, io,
+                        FakeClock(_at(13, 5)), max_slots=5, finish_at="13:50:00",
+                        tp_price=_tp, notify=notified.append)
+        with patch.object(io, "day_rows", side_effect=RuntimeError("boom")):
+            eng._summarize()
+        self.assertEqual(len(notified), 1)
+        self.assertIn("정산 계산 실패", notified[0])
+        self.assertTrue(notified[0].startswith("⚠ "))
+        self.assertIn("자리 ", notified[0])
+
+    def test_fail_with_errors_single_suffix(self):
+        notified = []
+        io = FakeIO(rows=[_row("111111", fq1=10, fp1=5000)])
+        eng = we.Engine(E, URL, [_cand("111111")], {"A": _pol()}, io,
+                        FakeClock(_at(13, 5)), max_slots=5, finish_at="13:50:00",
+                        tp_price=_tp, notify=notified.append)
+        eng.stats["errors"] = ["e1", "e2"]
+        with patch.object(io, "day_rows", side_effect=RuntimeError("boom")):
+            eng._summarize()
+        self.assertEqual(len(notified), 1)
+        first = notified[0].splitlines()[0]
+        self.assertIn("정산 계산 실패·오류 2", first)
+        self.assertEqual(first.count("·오류"), 1)
+        self.assertTrue(first.startswith("⚠ "))
+        self.assertIn("오류: e1", notified[0])
+
+
 if __name__ == "__main__":
     unittest.main()
