@@ -4462,6 +4462,18 @@ class SettleMissingPxTest(unittest.TestCase):
         self.assertIsNone(rows[0]["pnl"])
         eng._summarize()  # 예외 없이
         self.assertIn("계산불가", notified[0])
+        self.assertTrue(notified[0].startswith("⚠ "))
+
+    def test_settle_prefers_bf_over_stale_ledger(self):
+        io = FakeIO(rows=[_row("111111", fq1=50, fp1=5000)])
+        eng = we.Engine(E, URL, [_cand("111111")],
+                        {"A": _pol()}, io,
+                        FakeClock(_at(13, 5)), max_slots=5, finish_at="13:50:00",
+                        tp_price=_tp)
+        eng.bf = {norm("B_111111"): {"qty": 100, "price": 5050}}
+        rows = eng._settle()
+        self.assertEqual(rows[0]["bq"], 100)
+        self.assertEqual(rows[0]["bp"], 5050)
 
 
 class SettleFailTest(unittest.TestCase):
