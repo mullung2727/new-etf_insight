@@ -9,8 +9,17 @@
 #
 # 추가 차단: 저장소 루트엔 pyproject.toml 이 없어 `uv run python` 이 시스템 Python(sklearn 등 없음)을 잡는다.
 #   cwd 가 etl/ 가 아니고 명령에 `cd …etl` 도 `--project …etl` 도 없으면 `uv run … python` 차단.
+# LANG 이 비면 `grep -P` 가 오류(rc 2)를 내고 그대로 통과돼 훅이 무력화됐다(2026-12-31)
+export LC_ALL=C.UTF-8
 input=$(cat)
 [ -z "$input" ] && exit 0
+
+# 빈 입력 python 차단: Python 3.14 가 대화형 실패를 무한 반복해 CPU 코어 하나를 다 씀
+if printf '%s' "$input" | grep -Pq 'python([0-9.]*|\.exe)?(?:(?!\\n).)*?<<-?[ \t]*(\\"|\x27)?([A-Za-z0-9_]+)(\\"|\x27)?(?:(?!\\n).)*\\n\3(\\n|"|\)| )' \
+  || printf '%s' "$input" | grep -Pq 'python([0-9.]*|\.exe)?( +(-X( +[^ ]+)?|-[uBIEsSi]+))*( +-)? +< */dev/null'; then
+  printf '%s' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"빈 입력으로 python 실행 금지 — Python 3.14 가 오류를 무한 반복해 CPU 를 다 씀. 코드를 넣거나 -c/스크립트 파일로 실행."}}'
+  exit 0
+fi
 
 cwd=$(printf '%s' "$input" | sed -nE 's#.*"cwd" *: *"([^"]*)".*#\1#p')
 # uv run 직전의 "마지막" cd 만 본다 (cd etl && cd .. && uv run 우회 차단). cd 는 명령 맨 앞·구분자 뒤일 때만 cd 로 인정.
