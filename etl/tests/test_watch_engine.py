@@ -4542,5 +4542,360 @@ class BothRefreshTest(unittest.TestCase):
         self.assertEqual(eng.ub, ub)
 
 
+# --- 아래: fast 모드(가격 트리거 + 뒤 조회) ---
+
+
+import concurrent.futures
+import copy
+
+
+class FakeBg:
+    """가짜 bg — submit 순간 fn 을 돌려 값을 잡아 두고 finish() 때 끝낸다."""
+
+    def __init__(self):
+        self.submits = 0
+        self._pending = []
+
+    def submit(self, fn):
+        self.submits += 1
+        fut = concurrent.futures.Future()
+        try:
+            res = fn()
+        except Exception as exc:
+            self._pending.append((fut, exc, True))
+        else:
+            self._pending.append((fut, copy.deepcopy(res), False))
+        return fut
+
+    def finish(self):
+        while self._pending:
+            fut, val, is_exc = self._pending.pop(0)
+            if is_exc:
+                fut.set_exception(val)
+            else:
+                fut.set_result(val)
+
+
+def _fast_eng(io, clk, cands, policies, bg, **kw):
+    kw.setdefault("max_slots", 5)
+    kw.setdefault("finish_at", "13:50:00")
+    kw.setdefault("tp_price", _tp)
+    return we.Engine(E, URL, cands, policies, io, clk, fast=True, bg=bg, **kw)
+
+
+class FastTest(unittest.TestCase):
+    def test_fast_false_no_hook_no_bg(self):
+        io = FakeIO()
+        bg = FakeBg()
+        eng = we.Engine(E, URL, [_cand("111111")], {"A": _pol()}, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp, bg=bg)
+        self.assertIsNone(eng.state.on_px)
+        eng.state.update_px("111111", 5000)
+        eng.step(_at(13, 5))
+        eng.state.set_poke()
+        eng.step(_at(13, 5, 31))
+        self.assertEqual(bg.submits, 0)
+        eng.state.publish("111111", 5000)
+        self.assertFalse(eng._wake.is_set())
+
+    def test_hit_wakes_once_per_descent(self):
+        clk = FakeClock(_at(13, 5))
+        eng = _fast_eng(FakeIO(), clk, [_cand("111111")], {"A": _pol()},
+                         FakeBg())
+        eng.state.publish("111111", 6000)  # 위 — 안 섬
+        self.assertFalse(eng._wake.is_set())
+        eng.state.publish("111111", 5000)  # 닿음 — 섬
+        self.assertTrue(eng._wake.is_set())
+        eng._wake.clear()
+        eng.state.publish("111111", 4990)  # 같은 자리 반복 — 안 섬
+        self.assertFalse(eng._wake.is_set())
+        eng.state.publish("111111", 6000)  # 위로 — 아래 자리 해제
+        eng._wake.clear()
+        eng.state.publish("111111", 5000)  # 새로 내려옴 — 섬
+        self.assertTrue(eng._wake.is_set())
+
+    def test_touch_and_back_orders_within_keep(self):
+        clk = FakeClock(_at(13, 5))
+        io = FakeIO()
+        eng = _fast_eng(io, clk, [_cand("111111")], {"A": _pol()}, FakeBg())
+        eng.step(_at(13, 5))  # 첫 동기 조회
+        clk.set(_at(13, 5, 10))
+        eng.state.publish("111111", 5000)
+        eng.state.publish("111111", 6000)  # 같은 바퀴 안에 위로 복귀
+        eng.step(_at(13, 5, 10))  # 마지막 가격은 위지만 0초 전 닿음 → 주문
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 5000)])
+
+    def test_touch_and_back_stale_no_order(self):
+        clk = FakeClock(_at(13, 5))
+        io = FakeIO()
+        eng = _fast_eng(io, clk, [_cand("111111")], {"A": _pol()}, FakeBg())
+        eng.step(_at(13, 5))
+        clk.set(_at(13, 5, 10))
+        eng.state.publish("111111", 5000)
+        eng.state.publish("111111", 6000)
+        clk.set(_at(13, 5, 11))
+        eng.step(_at(13, 5, 11))  # 0.5초 초과 — 주문 없음
+        self.assertEqual([c for c in io.calls if c[0] == "buy"], [])
+        self.assertIn("111111", eng.watching)
+
+    def test_bg_query_orders_other_ticker_while_pending(self):
+        clk = FakeClock(_at(13, 5))
+        io = FakeIO()
+        bg = FakeBg()
+        eng = _fast_eng(io, clk, [_cand("111111"), _cand("222222")],
+                         {"A": _pol()}, bg)
+        eng.step(_at(13, 5))
+        clk.set(_at(13, 5, 10))
+        eng.state.set_poke()
+        eng.state.publish("222222", 5000)
+        eng.step(_at(13, 5, 10))  # 조회 미완 + 새 종목 즉시 주문
+        self.assertEqual(bg.submits, 1)
+        self.assertIsNotNone(eng._job)
+        self.assertFalse(eng._job.done())
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "222222", 10, 5000)])
+        bg.finish()
+
+    def test_ioc_sent_after_query_start_not_settled(self):
+        clk = FakeClock(_at(13, 5))
+        io = IocFakeIO()
+        bg = FakeBg()
+        eng = _fast_eng(io, clk, [_cand("111111", "A")],
+                         {"A": _pol(ioc=True)}, bg)
+        t0 = _at(13, 5)
+        eng.step(t0)  # 첫 동기 조회
+        eng.state.set_poke()
+        t1 = t0 + timedelta(seconds=1)
+        clk.set(t1)
+        eng.step(t1)  # bg 조회 시작
+        self.assertEqual(bg.submits, 1)
+        t2 = t0 + timedelta(seconds=2)
+        clk.set(t2)
+        eng.state.publish("111111", 5000)
+        eng.step(t2)  # 조회 중 IOC 송신
+        self.assertEqual(len([c for c in io.calls if c[0] == "buy"]), 1)
+        bg.finish()
+        eng.state.publish("111111", 6000)
+        t3 = t0 + timedelta(seconds=3)
+        clk.set(t3)
+        eng.step(t3)  # 시작 시각 기준이라 확정 안 됨
+        self.assertIn("111111", eng._ioc_inflight)
+        self.assertEqual(len([c for c in io.calls if c[0] == "buy"]), 1)
+        eng.state.set_poke()
+        t4 = t0 + timedelta(seconds=5)
+        clk.set(t4)
+        eng.step(t4)  # 송신 2초 뒤 시작한 조회
+        self.assertEqual(bg.submits, 2)
+        bg.finish()
+        t5 = t0 + timedelta(seconds=6)
+        clk.set(t5)
+        eng.step(t5)
+        self.assertNotIn("111111", eng._ioc_inflight)
+
+    def test_bg_query_slot_blocks_second(self):
+        clk = FakeClock(_at(13, 5))
+        io = FakeIO()
+        bg = FakeBg()
+        eng = _fast_eng(io, clk, [_cand("111111"), _cand("222222")],
+                         {"A": _pol()}, bg, max_slots=1)
+        eng.step(_at(13, 5))
+        clk.set(_at(13, 5, 10))
+        eng.state.set_poke()
+        eng.state.publish("111111", 5000)
+        eng.step(_at(13, 5, 10))  # 조회 제출 + 1건 주문
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 5000)])
+        eng.state.publish("222222", 5000)
+        clk.set(_at(13, 5, 11))
+        eng.step(_at(13, 5, 11))  # 조회 중 — 자리 막힘
+        self.assertFalse(eng._job.done())
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 5000)])
+        self.assertIn("222222", eng.watching)
+        bg.finish()
+
+    def test_bg_query_budget_blocks_second(self):
+        clk = FakeClock(_at(13, 5))
+        io = FakeIO()
+        bg = FakeBg()
+        eng = _fast_eng(io, clk, [_cand("111111"), _cand("222222")],
+                         {"A": _pol()}, bg, day_budget=50_000)
+        eng.step(_at(13, 5))
+        clk.set(_at(13, 5, 10))
+        eng.state.set_poke()
+        eng.state.publish("111111", 5000)
+        eng.step(_at(13, 5, 10))  # 조회 제출 + 1건 주문
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 5000)])
+        eng.state.publish("222222", 5000)
+        clk.set(_at(13, 5, 11))
+        eng.step(_at(13, 5, 11))  # 조회 중 — 돈 막힘
+        self.assertFalse(eng._job.done())
+        self.assertEqual([c for c in io.calls if c[0] == "buy"],
+                         [("buy", "111111", 10, 5000)])
+        bg.finish()
+
+    def test_cancel_during_query_discards_result(self):
+        io = FakeIO(rows=[_row("111111", ord1="U1", q1=10)],
+                    ub={"U1": {"ticker": "111111", "oso_qty": 10}})
+        bg = FakeBg()
+        clk = FakeClock(_at(13, 5))
+        eng = _fast_eng(io, clk, [_cand("222222")], {"A": _pol()}, bg)
+        t0 = _at(13, 5)
+        eng.step(t0)
+        self.assertIn("U1", eng.ub)
+        eng.state.set_poke()
+        t1 = t0 + timedelta(seconds=10)
+        clk.set(t1)
+        eng.step(t1)  # bg 조회 제출 (U1 담은 채로 잡힘)
+        self.assertEqual(bg.submits, 1)
+        io.ub.pop("U1")  # broker 에서 취소 확인
+        eng._buy_cancel_ok("U1", "111111")
+        self.assertNotIn("U1", eng.ub)
+        bg.finish()
+        t2 = t0 + timedelta(seconds=11)
+        clk.set(t2)
+        eng.step(t2)  # 묵은 결과 버림 + 새 조회 시작
+        self.assertNotIn("U1", eng.ub)
+        self.assertEqual(bg.submits, 2)
+        self.assertFalse(eng._job.done())
+
+    def test_close_time_drains_then_sync(self):
+        io = FakeIO(rows=[_row("111111", q1=50)],
+                    bf={"B_111111": {"qty": 50, "price": 8000}},
+                    trad={"111111": 50})
+        bg = FakeBg()
+        clk = FakeClock(_at(13, 5))
+        eng = _fast_eng(io, clk, [_cand("111111", qty=50)],
+                         {"A": _pol(tp_mult=1.04, close_at="13:45:00")}, bg)
+        eng.step(_at(13, 5))  # 익절 50
+        self.assertEqual([c for c in io.calls if c[0] == "sell"],
+                         [("sell", "111111", 50, 8320)])
+        eng.state.set_poke()
+        clk.set(_at(13, 44, 50))
+        eng.step(_at(13, 44, 50))  # bg 조회 제출
+        self.assertEqual(bg.submits, 1)
+        self.assertFalse(eng._job.done())
+        bg.finish()
+        clk.set(_at(13, 45))
+        eng.step(_at(13, 45))  # 돌던 조회 받아 처리 + 정리
+        self.assertTrue(eng._fresh)
+        self.assertEqual(bg.submits, 1)
+        self.assertIsNone(eng._job)
+        mkts = [c for c in io.calls if c[0] == "sell" and c[3] is None]
+        self.assertEqual(mkts, [("sell", "111111", 50, None)])
+        clk.set(_at(13, 45, 31))
+        eng.step(_at(13, 45, 31))  # 이후 동기 조회
+        self.assertEqual(bg.submits, 1)
+        self.assertTrue(eng._fresh)
+
+    def test_bg_none_result_fails_like_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clk = FakeClock(_at(13, 5))
+            io = _FailIO()
+            log, path = _evlog(tmp, clk)
+            bg = FakeBg()
+            eng = _fast_eng(io, clk, [_cand("111111")], {"A": _pol()}, bg,
+                            events=log)
+            t0 = _at(13, 5)
+            eng.step(t0)
+            io.fail.add("tradable")
+            eng.state.set_poke()
+            t1 = t0 + timedelta(seconds=10)
+            clk.set(t1)
+            eng.step(t1)
+            self.assertEqual(bg.submits, 1)
+            bg.finish()
+            t2 = t0 + timedelta(seconds=11)
+            clk.set(t2)
+            eng.step(t2)
+            self.assertFalse(eng._fresh)
+            self.assertEqual(eng._refresh_fail_at, t1)
+            self.assertTrue(log.flush())
+            recs = _read_evs(path)
+        fails = [r for r in recs if r["ev"] == "query_fail"]
+        self.assertEqual(len(fails), 1)
+        self.assertIn("tradable", fails[0]["which"])
+
+    def test_bg_exception_propagates_and_force_recovers(self):
+        io = FakeIO()
+        bg = FakeBg()
+        clk = FakeClock(_at(13, 5))
+        eng = _fast_eng(io, clk, [_cand("111111")], {"A": _pol()}, bg)
+        t0 = _at(13, 5)
+        eng.step(t0)
+        with patch.object(io, "fills", side_effect=RuntimeError("boom")):
+            eng.state.set_poke()
+            t1 = t0 + timedelta(seconds=10)
+            clk.set(t1)
+            eng.step(t1)  # 제출은 됨 (예외는 잡아 둠)
+        self.assertEqual(bg.submits, 1)
+        self.assertFalse(eng._job.done())
+        bg.finish()
+        t2 = t0 + timedelta(seconds=11)
+        clk.set(t2)
+        with self.assertRaises(RuntimeError):
+            eng.step(t2)
+        self.assertIsNone(eng._job)
+        with patch.object(io, "fills", side_effect=RuntimeError("boom")):
+            eng.state.set_poke()
+            t3 = t0 + timedelta(seconds=12)
+            clk.set(t3)
+            eng.step(t3)
+        self.assertEqual(bg.submits, 2)
+        bg.finish()
+        t4 = t0 + timedelta(seconds=13)
+        clk.set(t4)
+        self.assertTrue(eng._refresh(t4, force=True))  # 묵은 예외 무시 + 새로 조회
+        self.assertEqual(bg.submits, 2)
+        self.assertIsNone(eng._job)
+
+    def test_hit_and_send_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clk = FakeClock(_at(13, 5))
+            io = FakeIO()
+            bg = FakeBg()
+            log, path = _evlog(tmp, clk)
+            eng = _fast_eng(io, clk, [_cand("111111")], {"A": _pol()}, bg,
+                            events=log)
+            t0 = _at(13, 5)
+            eng.step(t0)
+            t1 = t0 + timedelta(seconds=10)
+            clk.set(t1)
+            recv = "2026-12-07T13:05:10.123+09:00"
+            line = "data: " + json.dumps(
+                {"channel": "0B",
+                 "payload": {"item": "111111", "10": "5000", "20": "130510",
+                             "_recv_ts": recv}})
+            we.feed_line(eng.state, line)
+            eng.state.update_alt("111111", 4990, _at(13, 5, 10))
+            eng.state.set_poke()
+            eng.step(t1)
+            self.assertTrue(log.flush())
+            recs = _read_evs(path)
+        hits = [r for r in recs if r["ev"] == "hit"]
+        self.assertEqual(len(hits), 2)
+        by_from = {h["from"]: h for h in hits}
+        self.assertEqual(set(by_from), {"키움", "토스"})
+        self.assertEqual(by_from["키움"]["recv"], recv)
+        self.assertIsNone(by_from["키움"]["traded"])
+        self.assertIsNone(by_from["토스"]["recv"])
+        sends = [r for r in recs if r["ev"] == "send"]
+        self.assertEqual(len(sends), 1)
+        send = sends[0]
+        self.assertEqual(send["hit_px"], 4990)
+        self.assertEqual(send["hit_from"], "토스")
+        self.assertEqual(send["hit_at"], "13:05:10.000")
+        self.assertTrue(send["querying"])
+
+    def test_clock_wait_returns_at_once_when_set(self):
+        ev = threading.Event()
+        ev.set()
+        self.assertTrue(we.Clock().wait(ev, 30))
+        self.assertFalse(we.Clock().wait(threading.Event(), 0))
+
+
 if __name__ == "__main__":
     unittest.main()
