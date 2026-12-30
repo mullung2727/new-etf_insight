@@ -4848,9 +4848,59 @@ class FastTest(unittest.TestCase):
         bg.finish()
         t4 = t0 + timedelta(seconds=13)
         clk.set(t4)
+        n = [0]
+        orig_fills = io.fills
+
+        def counting(side):
+            n[0] += 1
+            return orig_fills(side)
+
+        io.fills = counting
         self.assertTrue(eng._refresh(t4, force=True))  # 묵은 예외 무시 + 새로 조회
+        self.assertEqual(n[0], 2)  # buy·sell 실제 조회
+        self.assertTrue(eng._fresh)
+        self.assertEqual(eng.last_fill_check, t4)
         self.assertEqual(bg.submits, 2)
         self.assertIsNone(eng._job)
+
+    def test_force_refresh_within_interval_still_queries(self):
+        clk = FakeClock(_at(13, 5))
+        io = FakeIO()
+        eng = _fast_eng(io, clk, [_cand("111111")], {"A": _pol()}, FakeBg())
+        t0 = _at(13, 5)
+        eng.step(t0)  # 첫 동기 조회
+        n = [0]
+        orig_fills = io.fills
+
+        def counting(side):
+            n[0] += 1
+            return orig_fills(side)
+
+        io.fills = counting
+        t1 = t0 + timedelta(seconds=10)
+        clk.set(t1)
+        self.assertTrue(eng._refresh(t1, force=True))  # poke 없이 30초 안 — 그래도 조회
+        self.assertEqual(n[0], 2)
+        self.assertTrue(eng._fresh)
+        self.assertEqual(eng.last_fill_check, t1)
+
+    def test_hit_stale_by_query_clock_no_order(self):
+        clk = FakeClock(_at(13, 5))
+        io = FakeIO()
+        eng = _fast_eng(io, clk, [_cand("111111")], {"A": _pol()}, FakeBg())
+        t0 = _at(13, 5)
+        eng.state.publish("111111", 5000)  # 조회 시작 무렵 닿음
+        eng.state.publish("111111", 6000)  # 돌아감
+        orig_fills = io.fills
+
+        def slow(side):
+            clk.set(t0 + timedelta(seconds=3))  # 첫 동기 조회 동안 시계 3초 흐름
+            return orig_fills(side)
+
+        io.fills = slow
+        eng.step(t0)
+        self.assertEqual([c for c in io.calls if c[0] == "buy"], [])
+        self.assertIn("111111", eng.watching)
 
     def test_hit_and_send_fields(self):
         with tempfile.TemporaryDirectory() as tmp:
