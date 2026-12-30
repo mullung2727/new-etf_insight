@@ -8,6 +8,7 @@ httpx.post / get_token / _config / time을 mock해 HTTP·실대기 없이 제어
 from __future__ import annotations
 
 import copy
+import ssl
 import threading
 import unittest
 from unittest.mock import patch
@@ -372,6 +373,26 @@ class TestAuthRetry(_Base):
             with self.assertRaises(KiwoomError):
                 client.request("ust20000", "/ep", {})
         self.assertEqual(calls["n"], 2)  # 최초1 + 재시도1
+
+
+class TestSSLContextReuse(_Base):
+    def test_reuses_module_ssl_context(self):
+        seen: list = []
+
+        def post(*a, **k):
+            seen.append(k.get("verify"))
+            return FakeResp(200, {"return_code": 0})
+
+        with patch.object(client, "_MIN_INTERVAL", 0), \
+             patch.object(client.httpx, "post", side_effect=post):
+            client.request("ka10001", "/ep", {})
+            client.request("ka10001", "/ep", {})
+        self.assertEqual(len(seen), 2)
+        for v in seen:
+            self.assertIs(v, client._SSL_CONTEXT)
+        self.assertIsInstance(client._SSL_CONTEXT, ssl.SSLContext)
+        self.assertEqual(client._SSL_CONTEXT.verify_mode, ssl.CERT_REQUIRED)
+        self.assertIs(client._SSL_CONTEXT.check_hostname, True)
 
 
 if __name__ == "__main__":

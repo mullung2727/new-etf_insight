@@ -41,6 +41,8 @@ _TRANSIENT_DELAY = 0.3  # 재시도 전 대기(초)
 _AUTH_RETRIES = 3       # 인증 거부(8004/8005) 재시도 횟수
 _AUTH_DELAY = 0.5       # 재시도 전 기본 대기(초) × 시도번호
 _ORDER_TRS = ("kt1000", "ust2000")  # 주문·정정·취소 TR 접두사
+# httpx.post가 호출마다 SSL 컨텍스트(인증서 목록)를 새로 만들면 호출당 약 0.36초 소모 → 한 번만 만들어 재사용. 연결은 매번 새로 맺는다.
+_SSL_CONTEXT = httpx.create_ssl_context()
 
 
 def _throttle(order: bool = False) -> None:
@@ -124,7 +126,7 @@ def request(
         _throttle(api_id.startswith(_ORDER_TRS))
         _t1 = time.monotonic()
         try:
-            resp = httpx.post(url, json=body or {}, headers=headers, timeout=15.0)
+            resp = httpx.post(url, json=body or {}, headers=headers, timeout=15.0, verify=_SSL_CONTEXT)
         except httpx.HTTPError as exc:
             logger.info("%s transport error wait=%.2fs resp=%.2fs", api_id, _t1 - _t0, time.monotonic() - _t1)
             raise KiwoomError(f"{api_id} request failed: {exc}") from exc
