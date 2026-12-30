@@ -1444,7 +1444,7 @@ class Engine:
         if (not force and self._refresh_fail_at is not None
                 and (now - self._refresh_fail_at).total_seconds() < FILL_INTERVAL_S):
             return False
-        if (not poke and self.last_fill_check is not None
+        if (not force and not poke and self.last_fill_check is not None
                 and (now - self.last_fill_check).total_seconds() < FILL_INTERVAL_S):
             return self.bf is not None
         if self._can_bg(now) and not force:
@@ -1959,7 +1959,7 @@ class Engine:
             frm = srcs.get(t, "키움")
             if last is None or last > c["limit"]:
                 h = hits.get(t)
-                if h is None or h[0] > c["limit"] or (now - h[2]).total_seconds() > HIT_KEEP_S:
+                if h is None or h[0] > c["limit"] or (t0 - h[2]).total_seconds() > HIT_KEEP_S:
                     continue
                 last, frm = h[0], h[1]  # 확인 사이에 닿았다 돌아간 가격
             self._note_touch(t, src, last, c["limit"], frm)
