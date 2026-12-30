@@ -137,13 +137,12 @@ def _reconcile(date: str, side: str, row: dict[str, Any], summary: dict[str, int
 def sync_trades(date: str) -> dict[str, int]:
     """``date``(YYYYMMDD) 당일 계좌 전체 체결을 노트에 동기화한다. 멱등.
 
-    매수(sell_tp=2)·매도(sell_tp=1)를 따로 조회해 출처로 side를 확정한다.
+    sell_tp=0 한 번 조회로 매수·매도를 나눠 출처로 side를 확정한다(못 나누면 따로 조회).
     반환: {"created": 신규 이벤트 수, "updated": 갱신된 이벤트 수, "notes": 신규 노트 수}.
     """
     summary = {"created": 0, "updated": 0, "notes": 0}
     # 키움 HTTP 조회는 lock 밖에서(느린 네트워크가 실시간 경로를 막지 않도록).
-    buys = orders.get_order_history(date, sell_tp="2")
-    sells = orders.get_order_history(date, sell_tp="1")
+    buys, sells = orders.get_order_history_both(date)
     with _lock:  # SQLite 쓰기만 직렬화
         for row in buys:
             _reconcile(date, "buy", row, summary)

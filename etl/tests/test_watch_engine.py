@@ -4507,5 +4507,40 @@ class SettleFailTest(unittest.TestCase):
         self.assertIn("오류: e1", notified[0])
 
 
+class BothRefreshTest(unittest.TestCase):
+    def test_refresh_calls_both_once_each_in_order(self):
+        io = FakeIO()
+        calls: list[str] = []
+        ub = {"UB1": {"ticker": "777777", "oso_qty": 1}}
+
+        def unfilled_both():
+            calls.append("unfilled_both")
+            return ub, {}
+
+        def fills_both():
+            calls.append("fills_both")
+            return {}, {}
+
+        def tradable():
+            calls.append("tradable")
+            return {}
+
+        io.unfilled_both = unfilled_both
+        io.fills_both = fills_both
+        io.tradable = tradable
+        eng = we.Engine(E, URL, [_cand("777777")], {"A": _pol()}, io,
+                        FakeClock(_at(13, 5)),
+                        max_slots=5, finish_at="13:50:00", tp_price=_tp)
+        with patch.object(io, "fills",
+                          side_effect=AssertionError("fills 호출 금지")) as mfills, \
+                patch.object(io, "unfilled",
+                             side_effect=AssertionError("unfilled 호출 금지")) as munfilled:
+            self.assertTrue(eng._refresh(_at(13, 5)))
+        self.assertEqual(calls, ["unfilled_both", "fills_both", "tradable"])
+        mfills.assert_not_called()
+        munfilled.assert_not_called()
+        self.assertEqual(eng.ub, ub)
+
+
 if __name__ == "__main__":
     unittest.main()
