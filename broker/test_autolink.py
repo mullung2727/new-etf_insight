@@ -42,14 +42,14 @@ class _Base(unittest.TestCase):
         # 매수/매도 응답을 테스트가 주입.
         self._buys: list[dict] = []
         self._sells: list[dict] = []
-        self._orig = orders.get_order_history
-        orders.get_order_history = self._fake_history
+        self._orig = orders.get_order_history_both
+        orders.get_order_history_both = self._fake_both
         # create_note가 실제 키움 ka10001을 때리지 않도록 종목명 조회 스텁.
         self._orig_resolve = store.resolve_name
         store.resolve_name = lambda symbol: None
 
     def tearDown(self):
-        orders.get_order_history = self._orig
+        orders.get_order_history_both = self._orig
         store.resolve_name = self._orig_resolve
         if db._conn is not None:
             db._conn.close()
@@ -57,8 +57,8 @@ class _Base(unittest.TestCase):
         os.environ.pop("NOTES_DB_PATH", None)
         self.db.unlink(missing_ok=True)
 
-    def _fake_history(self, date: str, sell_tp: str = "2") -> list[dict]:
-        return self._buys if sell_tp == "2" else self._sells
+    def _fake_both(self, date: str) -> tuple[list[dict], list[dict]]:
+        return self._buys, self._sells
 
     def _only_note(self):
         notes = store.list_notes()

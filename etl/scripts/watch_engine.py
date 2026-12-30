@@ -4,6 +4,7 @@ io 프로토콜 (호출자가 구현하는 객체):
   fills(side) -> {정규 주문번호: {"qty", "price"}} | None — "buy"/"sell" 체결 집계
   unfilled(side) -> {정규 주문번호: {"ticker", "oso_qty"}} | None — 미체결 목록
   tradable() -> {ticker: 수량} | None — 매도 가능 수량
+  fills_both()/unfilled_both() — 선택. 있으면 _refresh·정리가 한 번 조회로 (buy, sell)을 받음
   buy(t, qty, price, ioc=False) -> {"order_no", "status", ...} — 지정가 매수. ioc=True 면 broker IOC(즉시 체결분만, 나머지 자동 취소) — IOC 정책 src 에만 넘김
   sell(t, qty, price) -> 주문번호 str (빈 값이면 실패) — price None 이면 시장가
   cancel(no, t) -> bool — 취소 요청 접수 여부
@@ -673,6 +674,14 @@ def buy_fill(row, fills) -> tuple[int, float | None]:
     return (q, v / q if v else None)
 
 
+def _both(io, name: str):
+    """(buy, sell) 한 번 조회 — io.<name>_both 있으면 그 결과, 없으면 따로 조회."""
+    both = getattr(io, f"{name}_both", None)  # 재생·테스트용 가짜 io 는 _both 가 없을 수 있음
+    if callable(both):
+        return both()
+    return getattr(io, name)("buy"), getattr(io, name)("sell")
+
+
 def _record_safe(fn):
     """기록용 계산 데코레이터 — 안에서 뭐가 터져도 삼키고 매매 계속. 삼킨 건 첫 1회만 화면에."""
     def wrap(self, *args, **kwargs):
@@ -1298,15 +1307,13 @@ class Engine:
         if (not poke and self.last_fill_check is not None
                 and (now - self.last_fill_check).total_seconds() < FILL_INTERVAL_S):
             return self.bf is not None
-        ub, m1 = self._timed(self._io.unfilled, "buy")
-        us, m2 = self._timed(self._io.unfilled, "sell")
-        bf, m3 = self._timed(self._io.fills, "buy")
-        sf, m4 = self._timed(self._io.fills, "sell")
-        trad, m5 = self._timed(self._io.tradable)
+        (ub, us), m1 = self._timed(_both, self._io, "unfilled")
+        (bf, sf), m2 = self._timed(_both, self._io, "fills")
+        trad, m3 = self._timed(self._io.tradable)
         if None in (bf, sf, ub, us, trad):
             self._qfail_streak += 1
             which = [n for n, v in (("unfilled_buy", ub), ("unfilled_sell", us), ("fills_buy", bf), ("fills_sell", sf), ("tradable", trad)) if v is None]
-            self._ev("query_fail", which=which, ms=m1 + m2 + m3 + m4 + m5, streak=self._qfail_streak)
+            self._ev("query_fail", which=which, ms=m1 + m2 + m3, streak=self._qfail_streak)
             self._refresh_fail_at = now
             if self._refresh_fail_since is None:
                 self._refresh_fail_since = now
@@ -2042,8 +2049,7 @@ class Engine:
                 unconfirmed.add(t)
                 self._err(f"{t} 익절 취소 미확인 — 시장가 안 냄", t=t)
         trad = self._io.tradable()
-        bf = self._io.fills("buy")
-        sf = self._io.fills("sell")
+        bf, sf = _both(self._io, "fills")
         if trad is None:
             self._err("매도가능 조회 실패 — 시장가 안 냄")
             return False

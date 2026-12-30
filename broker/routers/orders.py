@@ -145,10 +145,10 @@ def place_strategy_order(req: OrderRequest) -> OrderResult:
 def get_order_history(date: str, side: str = "buy") -> list[dict[str, Any]]:
     """당일 체결내역을 정규화해 반환한다 (체결 대조·매도 청산 확인용).
 
-    date: 주문일자 YYYYMMDD. side: buy(기본·매수 체결대조)/sell(매도 청산 확인).
+    date: 주문일자 YYYYMMDD. side: buy(기본·매수 체결대조)/sell(매도 청산 확인)/all.
     각 항목은 0-padding을 제거한 정수/순수 종목코드.
     """
-    sell_tp = "1" if side == "sell" else "2"
+    sell_tp = "1" if side == "sell" else "0" if side == "all" else "2"
     rows = orders.get_order_history(date, sell_tp=sell_tp)
     return [
         {

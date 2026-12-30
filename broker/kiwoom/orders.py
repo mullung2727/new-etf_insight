@@ -80,7 +80,7 @@ def place_order(
 def get_order_history(date: str, sell_tp: str = "2") -> list[dict[str, Any]]:
     """kt00007 — 당일 체결내역(상세)을 연속조회 병합해 반환한다.
 
-    qry_tp=4(체결내역만), stk_bond_tp=1(주식). sell_tp: 1=매도, 2=매수(기본·체결대조용).
+    qry_tp=4(체결내역만), stk_bond_tp=1(주식). sell_tp: 0=전체, 1=매도, 2=매수(기본·체결대조용).
     매도 청산 체결확인은 sell_tp="1"로 호출. 반환 리스트는 원본
     ``acnt_ord_cntr_prps_dtl`` 항목 그대로(정규화는 라우트 책임).
     """
@@ -88,7 +88,7 @@ def get_order_history(date: str, sell_tp: str = "2") -> list[dict[str, Any]]:
         "ord_dt": date,        # YYYYMMDD
         "qry_tp": "4",         # 체결내역만
         "stk_bond_tp": "1",    # 주식
-        "sell_tp": sell_tp,    # 1=매도 / 2=매수
+        "sell_tp": sell_tp,    # 0=전체 / 1=매도 / 2=매수
         "stk_cd": "",          # 전체 종목
         "fr_ord_no": "",       # 전체
         "dmst_stex_tp": "%",   # 전체 거래소 (Required)
@@ -101,6 +101,24 @@ def get_order_history(date: str, sell_tp: str = "2") -> list[dict[str, Any]]:
         )
         rows.extend(res.data.get("acnt_ord_cntr_prps_dtl") or [])
     return rows
+
+
+def get_order_history_both(date: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """sell_tp="0" 한 번 조회로 (매수 행, 매도 행)을 순서 유지해 나눈다.
+
+    행의 ``io_tp_nm``에 "매수"만 있으면 매수, "매도"만 있으면 매도. 둘 다 있거나
+    둘 다 없는 행이 하나라도 있으면 나누지 않고 sell_tp="2"·"1"로 따로 조회한다.
+    """
+    rows = get_order_history(date, sell_tp="0")
+    buys: list[dict[str, Any]] = []
+    sells: list[dict[str, Any]] = []
+    for row in rows:
+        nm = str(row.get("io_tp_nm") or "")
+        has_buy, has_sell = "매수" in nm, "매도" in nm
+        if has_buy == has_sell:  # 둘 다 있거나 둘 다 없음 → 따로 조회
+            return get_order_history(date, sell_tp="2"), get_order_history(date, sell_tp="1")
+        (buys if has_buy else sells).append(row)
+    return buys, sells
 
 
 _TRDE_TP_BY_SIDE = {"sell": "1", "buy": "2", "all": "0"}

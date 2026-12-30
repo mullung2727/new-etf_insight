@@ -320,6 +320,58 @@ class TestOrderHistoryWrapper(unittest.TestCase):
         self.assertEqual(calls[1]["sell_tp"], "1")
 
 
+class TestOrderHistoryBoth(unittest.TestCase):
+    """kiwoom.orders.get_order_history_both — sell_tp=0 한 번 조회로 매수·매도 분리."""
+
+    def test_splits_single_fetch_by_io_tp_nm(self):
+        from kiwoom import orders as korders
+        from kiwoom.client import TrResult
+
+        rows = [
+            {"ord_no": "0000101", "io_tp_nm": "현금매수"},
+            {"ord_no": "0000102", "io_tp_nm": "-매도"},
+            {"ord_no": "0000103", "io_tp_nm": "+매수정정"},
+        ]
+        seen: list[str] = []
+
+        def fake(api_id, endpoint, body, *, cont_yn="N", next_key=""):
+            seen.append(body["sell_tp"])
+            return TrResult(data={"acnt_ord_cntr_prps_dtl": rows},
+                            cont_yn="N", next_key="")
+
+        with patch("kiwoom.orders.request", side_effect=fake):
+            buys, sells = korders.get_order_history_both("20260615")
+
+        self.assertEqual(seen, ["0"])  # 한 번 조회
+        self.assertEqual([r["ord_no"] for r in buys], ["0000101", "0000103"])
+        self.assertEqual([r["ord_no"] for r in sells], ["0000102"])
+
+    def test_unsplittable_row_falls_back_to_two_fetches(self):
+        from kiwoom import orders as korders
+        from kiwoom.client import TrResult
+
+        seen: list[str] = []
+
+        def fake(api_id, endpoint, body, *, cont_yn="N", next_key=""):
+            tp = body["sell_tp"]
+            seen.append(tp)
+            if tp == "0":
+                data = [{"ord_no": "0000101", "io_tp_nm": ""}]  # 둘 다 없음
+            elif tp == "2":
+                data = [{"ord_no": "0000101", "io_tp_nm": "현금매수"}]
+            else:
+                data = [{"ord_no": "0000102", "io_tp_nm": "-매도"}]
+            return TrResult(data={"acnt_ord_cntr_prps_dtl": data},
+                            cont_yn="N", next_key="")
+
+        with patch("kiwoom.orders.request", side_effect=fake):
+            buys, sells = korders.get_order_history_both("20260615")
+
+        self.assertEqual(seen, ["0", "2", "1"])
+        self.assertEqual([r["ord_no"] for r in buys], ["0000101"])
+        self.assertEqual([r["ord_no"] for r in sells], ["0000102"])
+
+
 class TestPlaceOrderExchange(unittest.TestCase):
     """kiwoom.orders.place_order — 신규 주문 body dmst_stex_tp 는 exchange 필드(기본 SOR)."""
 
@@ -430,6 +482,18 @@ class TestOrderHistoryRoute(_OrdersTestBase):
             self.client.get("/orders/history", params={"date": "20260601"})
             self.client.get("/orders/history", params={"date": "20260601", "side": "sell"})
         self.assertEqual(seen, [("20260601", "2"), ("20260601", "1")])
+
+    def test_all_side_passes_sell_tp_zero(self):
+        seen: list[str] = []
+
+        def fake(date, sell_tp="2"):
+            seen.append((date, sell_tp))
+            return []
+
+        with patch("routers.orders.orders.get_order_history", side_effect=fake):
+            resp = self.client.get("/orders/history", params={"date": "20260601", "side": "all"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(seen, [("20260601", "0")])
 
 
 class TestUnfilledRoute(_OrdersTestBase):
