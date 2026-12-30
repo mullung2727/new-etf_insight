@@ -1890,6 +1890,36 @@
         "channel": "discord",
         "to": "1513799139715190854"
       }
+    },
+    {
+      "id": "a7c3e5b1-8d2f-4a6c-9e1b-5f0d3c7a2e48",
+      "name": "toss-mirror",
+      "description": "Mon-Fri 08:45 start; toss 1-share mirror worker following local watch signals (long-running, ends after the close)",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "45 8 * * 1-5",
+        "tz": "Asia/Seoul"
+      },
+      "instructionFile": "ops/batches/toss-mirror.md",
+      "timeoutSeconds": 28800,
+      "runNote": "Windows Task Scheduler is authoritative.",
+      "windowsTask": {
+        "enabled": true,
+        "taskPath": "\\new-etf_insight\\",
+        "taskName": "toss-mirror",
+        "xmlFile": "ops/scheduled-tasks/toss-mirror.xml",
+        "runnerScript": "ops/scheduled-tasks/run-toss-mirror.ps1",
+        "delivery": {
+          "kind": "discordWebhook",
+          "env": "DISCORD_WEBHOOK_URL"
+        }
+      },
+      "delivery": {
+        "mode": "announce",
+        "channel": "discord",
+        "to": "1513799139715190854"
+      }
     }
   ]
 }
