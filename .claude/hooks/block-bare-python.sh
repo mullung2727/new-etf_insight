@@ -15,8 +15,8 @@ input=$(cat)
 [ -z "$input" ] && exit 0
 
 # 빈 입력 python 차단: Python 3.14 가 대화형 실패를 무한 반복해 CPU 코어 하나를 다 씀
-if printf '%s' "$input" | grep -Pq 'python([0-9.]*|\.exe)?(?:(?!\\n).)*?<<-?[ \t]*(\\"|\x27)?([A-Za-z0-9_]+)(\\"|\x27)?(?:(?!\\n).)*\\n\3(\\n|"|\)| )' \
-  || printf '%s' "$input" | grep -Pq 'python([0-9.]*|\.exe)?( +(-X( +[^ ]+)?|-[uBIEsSi]+))*( +-)? +< */dev/null'; then
+if printf '%s' "$input" | grep -Pq 'python([0-9.]*|\.exe)?(?:(?!\\n).)*?<<-?[ \t]*(\\"|\x27)?([A-Za-z0-9_]+)(\\"|\x27)?(?:(?!\\n).)*\\n\3(\\n|")' \
+  || printf '%s' "$input" | grep -Pq 'python([0-9.]*|\.exe)?( +(-X( +[^ ]+)?|-[uBIEsSi]+))*( +-)? *0? *< *(\\"|\x27)?/dev/null'; then
   printf '%s' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"빈 입력으로 python 실행 금지 — Python 3.14 가 오류를 무한 반복해 CPU 를 다 씀. 코드를 넣거나 -c/스크립트 파일로 실행."}}'
   exit 0
 fi
