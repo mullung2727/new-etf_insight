@@ -9,7 +9,9 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from scripts.timed_order_core import OrderApi, TimedOrderWorker
+from scripts.timed_order_core import (
+    MKT_RETRY_S, NONE_CHECKS, OrderApi, TimedOrderWorker, _fills,
+)
 
 E = "20261229"
 CANCEL_S = 40
@@ -64,7 +66,10 @@ class FakeApi:
         self.orders.append({"t": t, "side": side, "qty": qty, "price": price,
                             "kind": kind})
         if self.place_results:
-            return self.place_results.pop(0)
+            res = self.place_results.pop(0)
+            if isinstance(res, BaseException):
+                raise res
+            return res
         self._n += 1
         return {"order_no": str(self._n), "status": "submitted"}
 
@@ -182,7 +187,8 @@ class Case(unittest.TestCase):
 
     def test_zero_fill_no_sell(self):
         self._to_wait()
-        self.w._drive("005930", at("090040"))
+        for _ in range(NONE_CHECKS):
+            self.w._drive("005930", at("090040"))
         self.assertEqual(self.done("005930"), "미체결")
         self.assertEqual([o for o in self.api.orders if o["side"] == "sell"], [])
 
@@ -212,7 +218,8 @@ class Case(unittest.TestCase):
         self.assertIn("005930", self.w.st["pos"])
         self.api.hist_none = set()
         self.api.hist_map["buy"] = []
-        self.w._drive("005930", at("090043"))
+        for _ in range(NONE_CHECKS):
+            self.w._drive("005930", at("090043"))
         self.assertEqual(self.done("005930"), "미체결")
         self.assertTrue(no)
 
@@ -260,6 +267,54 @@ class Case(unittest.TestCase):
         self.assertEqual(self.done("005930"), "거부")
         self.assertEqual(self.w.st["orders_sent"], 0)
 
+    def test_buy_failed_treated_unknown(self):
+        self.api.place_results = [{"order_no": "", "status": "failed"}]
+        now = at("090000")
+        self.w._place_buy("005930", 10000, 5, now,
+                          started=now.isoformat())
+        self.assertEqual(self.w.st["pos"]["005930"]["stage"], "sending")
+        self.assertEqual(self.w.st["orders_sent"], 1)
+        self.api.unfilled_map["buy"] = {"7": unfilled_row("005930", 5, 10000,
+                                                           "7")}
+        self.w._drive("005930", at("090005"))
+        self.assertEqual(self.w.st["pos"]["005930"]["stage"], "wait")
+        self.assertEqual(self.w.st["pos"]["005930"]["no"], "7")
+        self.assertEqual(len(self.api.orders), 1)
+
+    def test_sell_failed_treated_unknown(self):
+        self._to_hold()
+        self.api.place_results = [{"order_no": "", "status": "failed"}]
+        self.w._drive("005930", at("090041"))
+        p = self.w.st["pos"]["005930"]
+        self.assertEqual(p.get("sell_no"), "")
+        self.assertTrue(p["sell_find_by"])
+        self.assertEqual(p["tries"], 0)
+        self.api.unfilled_map["sell"] = {"21": unfilled_row("005930", 6,
+                                                             10000, "21")}
+        self.w._drive("005930", at("090045"))
+        self.assertEqual(self.w.st["pos"]["005930"]["sell_no"], "21")
+        sells = [o for o in self.api.orders
+                 if o["side"] == "sell" and o["kind"] == "limit"]
+        self.assertEqual(len(sells), 1)
+
+    def test_market_failed_treated_unknown(self):
+        self._to_hold()
+        self.w._drive("005930", at("090041"))
+        self.api.place_results = [{"order_no": "", "status": "failed"}]
+        t_end = at("090040") + timedelta(seconds=HOLD_S)
+        for i in range(NONE_CHECKS):
+            self.w._drive("005930", t_end + timedelta(seconds=3 * i))
+        p = self.w.st["pos"]["005930"]
+        self.assertEqual(p.get("mkt_no"), "")
+        self.assertTrue(p["mkt_find_by"])
+        self.assertEqual(p.get("mkt_tries"), 0)
+        self.api.unfilled_map["sell"] = {"31": unfilled_row("005930", 6, 0,
+                                                             "31")}
+        self.w._drive("005930", t_end + timedelta(seconds=3 * NONE_CHECKS))
+        self.assertEqual(self.w.st["pos"]["005930"]["mkt_no"], "31")
+        mkts = [o for o in self.api.orders if o["kind"] == "market"]
+        self.assertEqual(len(mkts), 1)
+
     def test_settle_no_market_before_cancel(self):
         p = self._to_hold()
         self.w._drive("005930", at("090041"))
@@ -271,7 +326,9 @@ class Case(unittest.TestCase):
         self.assertEqual([o for o in self.api.orders if o["kind"] == "market"],
                          [])
         self.assertEqual(self.w.st["pos"]["005930"]["stage"], "settle")
-        self.w._drive("005930", t_end + timedelta(seconds=3))
+        for i in range(1, NONE_CHECKS):
+            self.w._drive("005930", t_end + timedelta(seconds=3 * i))
+        self.w._drive("005930", t_end + timedelta(seconds=3 * NONE_CHECKS))
         mkts = [o for o in self.api.orders if o["kind"] == "market"]
         self.assertEqual(len(mkts), 1)
         self.assertTrue(p)
@@ -292,15 +349,21 @@ class Case(unittest.TestCase):
         self.w._drive("005930", at("090041"))
         self.api.place_results = [{"order_no": "", "status": "rejected"}] * 4
         t_end = at("090040") + timedelta(seconds=HOLD_S)
-        self.w._drive("005930", t_end)
+        for i in range(NONE_CHECKS - 1):
+            self.w._drive("005930", t_end + timedelta(seconds=3 * i))
+        self.assertEqual([o for o in self.api.orders if o["kind"] == "market"],
+                         [])
+        t1 = t_end + timedelta(seconds=3 * (NONE_CHECKS - 1))
+        self.w._drive("005930", t1)
         self.assertEqual(self.w.st["pos"]["005930"]["stage"], "settle")
-        self.w._drive("005930", t_end + timedelta(seconds=3))
         mkts = [o for o in self.api.orders if o["kind"] == "market"]
         self.assertEqual(len(mkts), 1)
-        self.w._drive("005930", t_end + timedelta(seconds=5))
-        self.w._drive("005930", t_end + timedelta(seconds=10))
+        self.w._drive("005930", t1 + timedelta(seconds=MKT_RETRY_S))
+        mkts = [o for o in self.api.orders if o["kind"] == "market"]
+        self.assertEqual(len(mkts), 2)
+        self.w._drive("005930", t1 + timedelta(seconds=2 * MKT_RETRY_S))
         self.assertEqual(self.w.st["pos"]["005930"]["stage"], "settle")
-        self.w._drive("005930", t_end + timedelta(seconds=15))
+        self.w._drive("005930", t1 + timedelta(seconds=3 * MKT_RETRY_S))
         self.assertEqual(self.w.st["pos"]["005930"]["stage"], "stuck")
         mkts = [o for o in self.api.orders if o["kind"] == "market"]
         self.assertEqual(len(mkts), 4)
@@ -362,7 +425,8 @@ class Case(unittest.TestCase):
             return orig(t, now)
 
         self.w._drive = boom
-        self.w._drive_all(at("090040"))
+        for _ in range(NONE_CHECKS):
+            self.w._drive_all(at("090040"))
         self.assertEqual(self.done("000660"), "미체결")
         self.assertIn("005930", self.w.st["pos"])
         self.assertTrue(any(r.get("ev") == "error" for r in self.events.recs))
@@ -397,10 +461,383 @@ class Case(unittest.TestCase):
         self.assertEqual(self.w._note({}), "")
         self.assertEqual(self.w._no_fill_note({}), "")
         self._to_wait()
-        self.w._drive("005930", at("090040"))
+        for _ in range(NONE_CHECKS):
+            self.w._drive("005930", at("090040"))
         body = [n for n in self.notes if "미체결 005930" in n][0]
         self.assertIn("지정가 10,000", body)
         self.assertNotIn("지정가 10,000 — ", body)
+
+    def test_find_ours_none_means_fail(self):
+        self.api.unfilled_none = {"buy"}
+        self.assertEqual(self.w._find_ours("005930", 5, 10000, "buy"),
+                         (False, None))
+        self.api.unfilled_none = set()
+        self.api.hist_none = {"buy"}
+        self.assertEqual(self.w._find_ours("005930", 5, 10000, "buy"),
+                         (False, None))
+        self.api.hist_none = set()
+
+    def test_find_ours_groups_padded_no(self):
+        self.api.place_results = [{"order_no": "", "status": "unknown"}]
+        now = at("090000")
+        self.w._place_buy("005930", 10000, 5, now,
+                          started=now.isoformat())
+        self.api.unfilled_map["buy"] = {"0000007": unfilled_row(
+            "005930", 5, 10000, "0000007")}
+        self.api.hist_map["buy"] = [buy_fill("7", 0, 0, ord_qty=5,
+                                              ord_uv=10000)]
+        self.w._drive("005930", at("090005"))
+        self.assertEqual(self.w.st["pos"]["005930"]["stage"], "wait")
+        self.assertEqual(self.w.st["pos"]["005930"]["no"], "7")
+        self.assertEqual(len(self.api.orders), 1)
+
+    def test_find_ours_ignores_old_tm(self):
+        self.api.place_results = [{"order_no": "", "status": "unknown"}]
+        now = at("090000")
+        self.w._place_buy("005930", 10000, 5, now,
+                          started=now.isoformat())
+        old = buy_fill("9", 0, 0, ord_qty=5, ord_uv=10000)
+        old["raw"]["ord_tm"] = "08:00:00"
+        self.api.hist_map["buy"] = [old]
+        self.w._drive("005930", at("090005"))
+        self.assertEqual(self.w.st["pos"]["005930"]["stage"], "sending")
+        self.w._drive("005930", at("090030"))
+        self.assertEqual(self.done("005930"), "찾못")
+
+    def test_find_ours_picks_in_window_tm(self):
+        self.api.place_results = [{"order_no": "", "status": "unknown"}]
+        now = at("090000")
+        self.w._place_buy("005930", 10000, 5, now,
+                          started=now.isoformat())
+        old = buy_fill("9", 0, 0, ord_qty=5, ord_uv=10000)
+        old["raw"]["ord_tm"] = "07:59:00"
+        new = buy_fill("11", 0, 0, ord_qty=5, ord_uv=10000)
+        new["raw"]["ord_tm"] = "09:00:03"
+        self.api.hist_map["buy"] = [old, new]
+        self.w._drive("005930", at("090005"))
+        self.assertEqual(self.w.st["pos"]["005930"]["no"], "11")
+
+    def test_find_ours_skips_busy_and_used(self):
+        now = at("090000")
+        self.w._place_buy("000660", 10000, 5, now,
+                          started=now.isoformat())
+        self.w.st["pos"]["000660"]["no"] = "7"
+        self.api.place_results = [{"order_no": "", "status": "unknown"}]
+        self.w._place_buy("005930", 10000, 5, now,
+                          started=now.isoformat())
+        self.api.unfilled_map["buy"] = {"7": unfilled_row("005930", 5, 10000,
+                                                           "7")}
+        self.w._drive("005930", at("090005"))
+        self.assertEqual(self.w.st["pos"]["005930"]["stage"], "sending")
+        self.w._drop("000660", "x")
+        self.assertIn("7", self.w.st["used"])
+        self.w._drive("005930", at("090010"))
+        self.assertEqual(self.w.st["pos"]["005930"]["stage"], "sending")
+
+    def test_find_ours_skips_own_nos(self):
+        self._to_hold()
+        self.w._drive("005930", at("090041"))
+        sno = self.w.st["pos"]["005930"]["sell_no"]
+        self.assertTrue(sno)
+        # 시장가를 찾다가 자기 지정가 매도를 집으면 안 됨
+        self.api.unfilled_map["sell"] = {sno: unfilled_row("005930", 6,
+                                                            10000, sno)}
+        self.assertEqual(self.w._find_ours("005930", 6, None, "sell"),
+                         (True, None))
+        # 자기 매수 번호도 제외
+        bno = self.w.st["pos"]["005930"]["no"]
+        self.api.unfilled_map["buy"] = {bno: unfilled_row("005930", 10,
+                                                           10000, bno)}
+        self.assertEqual(self.w._find_ours("005930", 10, 10000, "buy"),
+                         (True, None))
+
+    def test_sending_lookup_fail_keeps_trying(self):
+        self.api.place_results = [{"order_no": "", "status": "unknown"}]
+        now = at("090000")
+        self.w._place_buy("005930", 10000, 5, now,
+                          started=now.isoformat())
+        self.api.unfilled_none = {"buy"}
+        self.w._drive("005930", at("090005"))
+        self.assertEqual(self.w.st["pos"]["005930"]["stage"], "sending")
+        self.w._drive("005930", at("090035"))
+        self.assertEqual(self.w.st["pos"]["005930"]["stage"], "sending")
+        fails = [n for n in self.notes if "주문 조회 실패" in n]
+        self.assertEqual(len(fails), 1)
+        self.api.unfilled_none = set()
+        self.api.unfilled_map["buy"] = {"7": unfilled_row("005930", 5, 10000,
+                                                           "7")}
+        self.w._drive("005930", at("090040"))
+        self.assertEqual(self.w.st["pos"]["005930"]["stage"], "wait")
+        self.assertEqual(self.w.st["pos"]["005930"]["no"], "7")
+
+    def test_find_step_lookup_fail_keeps_trying(self):
+        self._to_hold()
+        self.api.place_results = [{"order_no": "", "status": "unknown"}]
+        self.w._drive("005930", at("090041"))
+        self.assertTrue(self.w.st["pos"]["005930"]["sell_find_by"])
+        self.api.unfilled_none = {"sell"}
+        self.w._drive("005930", at("090045"))
+        p = self.w.st["pos"]["005930"]
+        self.assertEqual(p["stage"], "hold")
+        self.assertTrue(p["sell_find_by"])
+        self.w._drive("005930", at("090115"))
+        self.assertEqual(self.w.st["pos"]["005930"]["stage"], "hold")
+        fails = [n for n in self.notes if "주문 조회 실패" in n]
+        self.assertEqual(len(fails), 1)
+
+    def test_sell_place_crash_sends_once(self):
+        self._to_hold()
+        self.api.place_results = [KeyboardInterrupt()]
+        with self.assertRaises(KeyboardInterrupt):
+            self.w._drive("005930", at("090041"))
+        saved = self._saved()["pos"]["005930"]
+        self.assertTrue(saved["sell_find_by"])
+        self.api.unfilled_map["sell"] = {"21": unfilled_row("005930", 6,
+                                                             10000, "21")}
+        self._reopen()
+        self.w._drive("005930", at("090045"))
+        self.assertEqual(self.w.st["pos"]["005930"]["sell_no"], "21")
+        sells = [o for o in self.api.orders
+                 if o["side"] == "sell" and o["kind"] == "limit"]
+        self.assertEqual(len(sells), 1)
+
+    def test_mkt_place_crash_sends_once(self):
+        self._to_hold()
+        self.w._drive("005930", at("090041"))
+        t_end = at("090040") + timedelta(seconds=HOLD_S)
+        t1 = t_end + timedelta(seconds=3 * (NONE_CHECKS - 1))
+        for i in range(NONE_CHECKS - 1):
+            self.w._drive("005930", t_end + timedelta(seconds=3 * i))
+        self.api.place_results = [KeyboardInterrupt()]
+        with self.assertRaises(KeyboardInterrupt):
+            self.w._drive("005930", t1)
+        saved = self._saved()["pos"]["005930"]
+        self.assertTrue(saved["mkt_find_by"])
+        self.assertEqual(saved["mkt_qty"], 6)
+        self.api.unfilled_map["sell"] = {"31": unfilled_row("005930", 6, 0,
+                                                             "31")}
+        self._reopen()
+        self.w._drive("005930", t1 + timedelta(seconds=3))
+        self.assertEqual(self.w.st["pos"]["005930"]["mkt_no"], "31")
+        mkts = [o for o in self.api.orders if o["kind"] == "market"]
+        self.assertEqual(len(mkts), 1)
+
+    def test_hold_finds_sell_before_settle(self):
+        self._to_hold()
+        self.api.place_results = [{"order_no": "", "status": "unknown"}]
+        self.w._drive("005930", at("090041"))
+        self.api.unfilled_map["sell"] = {"21": unfilled_row("005930", 6,
+                                                             10000, "21")}
+        t_end = at("090040") + timedelta(seconds=HOLD_S)
+        self.w._drive("005930", t_end)
+        p = self.w.st["pos"]["005930"]
+        self.assertEqual(p["sell_no"], "21")
+        self.assertEqual(p["stage"], "settle")
+        self.assertEqual([o for o in self.api.orders if o["kind"] == "market"],
+                         [])
+
+    def test_hold_sell_unfound_goes_stuck(self):
+        self._to_hold()
+        self.api.place_results = [{"order_no": "", "status": "unknown"}]
+        self.w._drive("005930", at("090041"))
+        t_end = at("090040") + timedelta(seconds=HOLD_S)
+        self.w._drive("005930", t_end)
+        self.assertEqual(self.w.st["pos"]["005930"]["stage"], "stuck")
+        self.assertEqual([o for o in self.api.orders if o["kind"] == "market"],
+                         [])
+
+    def test_settle_finds_sell_before_market(self):
+        self._to_hold()
+        self.w._drive("005930", at("090041"))
+        t_end = at("090040") + timedelta(seconds=HOLD_S)
+        p = self.w.st["pos"]["005930"]
+        p["stage"] = "settle"
+        p["sell_no"] = ""
+        p["sell_find_by"] = (t_end + timedelta(seconds=30)).isoformat()
+        self.api.unfilled_map["sell"] = {"21": unfilled_row("005930", 6,
+                                                             10000, "21")}
+        self.w._drive("005930", t_end)
+        self.assertEqual(self.w.st["pos"]["005930"]["sell_no"], "21")
+        self.assertEqual([o for o in self.api.orders if o["kind"] == "market"],
+                         [])
+
+    def test_fills_states(self):
+        self.assertEqual(_fills([], "1"), (0, 0, "none"))
+        self.assertEqual(_fills([{"x": 1}], "1"), (0, 0, "none"))
+        a = buy_fill("1", 4, 9900)
+        b = buy_fill("1", 2, 9800)
+        other = buy_fill("2", 9, 1)
+        q, avg, st = _fills([a, b, other], "0000001")
+        self.assertEqual((q, st), (6, "final"))
+        self.assertAlmostEqual(avg, (4 * 9900 + 2 * 9800) / 6)
+        a["ord_remnq"] = "6"
+        self.assertEqual(_fills([a, b], "1")[2], "open")
+
+    def test_buy_open_partial_after_cancel(self):
+        no = self._to_wait()
+        row = buy_fill(no, 2, 9900, ord_qty=5, ord_uv=10000)
+        row["ord_remnq"] = "3"
+        self.api.hist_map["buy"] = [row]
+        for _ in range(5):
+            self.w._drive("005930", at("090040"))
+        self.assertEqual(self.w.st["pos"]["005930"]["stage"], "wait")
+        self.w._drive("005930", at("090040"))
+        p = self.w.st["pos"]["005930"]
+        self.assertEqual(p["stage"], "hold")
+        self.assertEqual(p["buy_qty"], 2)
+        self.assertTrue(any("부분 체결" in n for n in self.notes))
+        self.assertEqual(len(self.api.cancel_calls), 1)
+
+    def test_buy_final_ignores_cancel_state(self):
+        no = self._to_wait()
+        self.api.cancel_results = [False]
+        self.api.hist_map["buy"] = [buy_fill(no, 5, 9900, ord_qty=5,
+                                              ord_uv=10000)]
+        self.w._drive("005930", at("090040"))
+        p = self.w.st["pos"]["005930"]
+        self.assertEqual(p["stage"], "hold")
+        self.assertEqual(p["buy_qty"], 5)
+
+    def test_buy_no_recancel_until_relive(self):
+        self._to_wait()
+        self.w._drive("005930", at("090040"))
+        self.w._drive("005930", at("090043"))
+        self.assertEqual(len(self.api.cancel_calls), 1)
+        self.api.unfilled_map["buy"] = {"1": unfilled_row("005930", 5, 10000,
+                                                           "1")}
+        self.w._drive("005930", at("090046"))
+        self.assertEqual(len(self.api.cancel_calls), 2)
+        self.assertEqual(self.w.st["pos"]["005930"]["stage"], "wait")
+
+    def test_buy_none_uncancelled_zero_max(self):
+        self._to_wait()
+        self.api.cancel_results = [False] * 25
+        for _ in range(19):
+            self.w._drive("005930", at("090040"))
+        self.assertIn("005930", self.w.st["pos"])
+        self.w._drive("005930", at("090040"))
+        self.assertEqual(self.done("005930"), "미체결")
+        self.assertTrue(any("취소 확인 못 함" in n for n in self.notes))
+
+    def test_settle_late_history_caps_market(self):
+        self._to_hold(qty=10, fill_qty=10, uv=9900)
+        self.w._drive("005930", at("090041"))
+        sno = self.w.st["pos"]["005930"]["sell_no"]
+        t_end = at("090040") + timedelta(seconds=HOLD_S)
+        self.api.unfilled_map["sell"] = {sno: unfilled_row("005930", 10, 10000,
+                                                            sno)}
+        self.api.unfilled_map["sell"][sno]["oso_qty"] = 6
+        self.w._drive("005930", t_end)
+        self.assertEqual(self.w.st["pos"]["005930"]["sell_left"], 6)
+        del self.api.unfilled_map["sell"][sno]
+        for i in range(1, NONE_CHECKS):
+            self.w._drive("005930", t_end + timedelta(seconds=3 * i))
+        self.assertEqual([o for o in self.api.orders if o["kind"] == "market"],
+                         [])
+        self.api.hist_map["sell"] = [sell_fill(sno, 4, 10000)]
+        self.w._drive("005930", t_end + timedelta(seconds=3 * NONE_CHECKS))
+        mkts = [o for o in self.api.orders if o["kind"] == "market"]
+        self.assertEqual(len(mkts), 1)
+        self.assertEqual(mkts[0]["qty"], 6)
+
+    def test_settle_final_counts_cancel(self):
+        self._to_hold(qty=10, fill_qty=10, uv=9900)
+        self.w._drive("005930", at("090041"))
+        sno = self.w.st["pos"]["005930"]["sell_no"]
+        self.api.hist_map["sell"] = [sell_fill(sno, 4, 10000)]
+        self.api.cancel_results = [False] * NONE_CHECKS
+        t_end = at("090040") + timedelta(seconds=HOLD_S)
+        t1 = t_end + timedelta(seconds=3 * (NONE_CHECKS - 1))
+        self.w._drive("005930", t_end)
+        for i in range(1, NONE_CHECKS - 1):
+            self.w._drive("005930", t_end + timedelta(seconds=3 * i))
+        self.assertEqual([o for o in self.api.orders if o["kind"] == "market"],
+                         [])
+        self.w._drive("005930", t1)
+        mkts = [o for o in self.api.orders if o["kind"] == "market"]
+        self.assertEqual(len(mkts), 1)
+        self.assertEqual(mkts[0]["qty"], 6)
+        self.assertTrue(self.w.st["pos"]["005930"]["sell_cancelled"])
+
+    def test_settle_unconfirmed_stuck(self):
+        self._to_hold()
+        self.w._drive("005930", at("090041"))
+        self.api.cancel_results = [False] * 25
+        t_end = at("090040") + timedelta(seconds=HOLD_S)
+        for i in range(19):
+            self.w._drive("005930", t_end + timedelta(seconds=3 * i))
+        self.assertEqual(self.w.st["pos"]["005930"]["stage"], "settle")
+        self.w._drive("005930", t_end + timedelta(seconds=3 * 19))
+        self.assertEqual(self.w.st["pos"]["005930"]["stage"], "stuck")
+        self.assertTrue(any("❌" in n and "정리 수량 확인 불가" in n
+                            for n in self.notes))
+        self.assertEqual([o for o in self.api.orders if o["kind"] == "market"],
+                         [])
+
+    def test_settle_open_stuck(self):
+        self._to_hold()
+        self.w._drive("005930", at("090041"))
+        sno = self.w.st["pos"]["005930"]["sell_no"]
+        row = sell_fill(sno, 2, 10000)
+        row["ord_remnq"] = "4"
+        self.api.hist_map["sell"] = [row]
+        t_end = at("090040") + timedelta(seconds=HOLD_S)
+        for i in range(19):
+            self.w._drive("005930", t_end + timedelta(seconds=3 * i))
+        self.assertEqual(self.w.st["pos"]["005930"]["stage"], "settle")
+        self.w._drive("005930", t_end + timedelta(seconds=3 * 19))
+        self.assertEqual(self.w.st["pos"]["005930"]["stage"], "stuck")
+        self.assertTrue(any("❌" in n and "정리 수량 확인 불가" in n
+                            for n in self.notes))
+
+    def test_market_retry_skips_reconfirm(self):
+        self._to_hold()
+        self.w._drive("005930", at("090041"))
+        sno = self.w.st["pos"]["005930"]["sell_no"]
+        self.api.hist_map["sell"] = [sell_fill(sno, 2, 10000)]
+        self.api.place_results = [{"order_no": "", "status": "rejected"}] * 2
+        t_end = at("090040") + timedelta(seconds=HOLD_S)
+        self.w._drive("005930", t_end)
+        self.w._drive("005930", t_end + timedelta(seconds=MKT_RETRY_S))
+        mkts = [o for o in self.api.orders if o["kind"] == "market"]
+        self.assertEqual(len(mkts), 2)
+        self.assertTrue(all(m["qty"] == 4 for m in mkts))
+        sc = [c for c in self.api.cancel_calls if c[0] == sno]
+        self.assertEqual(len(sc), 1)
+
+    def test_mkt_short_stuck_no_reorder(self):
+        self._to_hold()
+        self.w._drive("005930", at("090041"))
+        t_end = at("090040") + timedelta(seconds=HOLD_S)
+        for i in range(NONE_CHECKS):
+            self.w._drive("005930", t_end + timedelta(seconds=3 * i))
+        mno = self.w.st["pos"]["005930"]["mkt_no"]
+        self.assertTrue(mno)
+        t1 = t_end + timedelta(seconds=3 * NONE_CHECKS)
+        self.api.hist_map["sell"] = [sell_fill(mno, 4, 9900)]
+        for i in range(19):
+            self.w._drive("005930", t1 + timedelta(seconds=3 * i))
+        self.assertEqual(self.w.st["pos"]["005930"]["stage"], "settle")
+        self.w._drive("005930", t1 + timedelta(seconds=3 * 19))
+        self.assertEqual(self.w.st["pos"]["005930"]["stage"], "stuck")
+        self.assertTrue(any("시장가 일부 미체결" in n and "2주 직접 확인" in n
+                            for n in self.notes))
+        mkts = [o for o in self.api.orders if o["kind"] == "market"]
+        self.assertEqual(len(mkts), 1)
+
+    def test_mkt_live_waits(self):
+        self._to_hold()
+        self.w._drive("005930", at("090041"))
+        t_end = at("090040") + timedelta(seconds=HOLD_S)
+        for i in range(NONE_CHECKS):
+            self.w._drive("005930", t_end + timedelta(seconds=3 * i))
+        mno = self.w.st["pos"]["005930"]["mkt_no"]
+        self.api.unfilled_map["sell"] = {mno: unfilled_row("005930", 6, 9900,
+                                                            mno)}
+        self.w._drive("005930", t_end + timedelta(seconds=3 * NONE_CHECKS))
+        p = self.w.st["pos"]["005930"]
+        self.assertEqual(p["stage"], "settle")
+        self.assertFalse(p.get("mkt_short_n"))
 
 
 class DryClient:
@@ -425,6 +862,15 @@ class OrderApiCase(unittest.TestCase):
         self.assertIs(api.cancel("1", "005930"), True)
         self.assertEqual(api.unfilled("buy"), {})
         self.assertEqual(api.history(E, "buy"), [])
+        self.assertEqual(c.calls, [])
+
+    def test_dry_run_place_no_client_call(self):
+        c = DryClient()
+        api = OrderApi(c, "http://x", dry_run=True)
+        r = api.place_limit("005930", "buy", 5, 10000)
+        self.assertEqual(r, {"order_no": "dry-005930", "status": "dry_run"})
+        r = api.place_market("005930", "sell", 5)
+        self.assertEqual(r, {"order_no": "dry-005930", "status": "dry_run"})
         self.assertEqual(c.calls, [])
 
 

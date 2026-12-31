@@ -20,6 +20,7 @@ MKT_RETRY_S = 5.0
 MKT_MAX_TRY = 3
 WAIT_MAX_FAIL = 5
 ZERO_MAX = 20
+NONE_CHECKS = 5  # 체결내역이 몇 바퀴 늦게 와서 짧으면 초과 매도
 
 
 def _write_json(path, payload: dict) -> Path:
@@ -72,6 +73,42 @@ def _match(row: dict, t: str, qty: int, px: int | None, *,
     return _num(src.get("ord_uv" if filled else "ord_price")) == px
 
 
+def _row_tm(row: dict) -> str:
+    """raw.ord_tm에서 숫자 6자리(HHMMSS). 없으면 빈 문자열."""
+    raw = row.get("raw") if isinstance(row, dict) else None
+    if not isinstance(raw, dict):
+        return ""
+    d = "".join(c for c in str(raw.get("ord_tm") or "") if c.isdigit())
+    return d if len(d) == 6 else ""
+
+
+def _live(u, no: str) -> bool:
+    want = normalize_order_no(no)
+    if not want:
+        return False
+    return any(normalize_order_no(k) == want for k in (u or {}))
+
+
+def _fills(rows, no: str) -> tuple[int, float, str]:
+    """그 주문 행 없음 none, ord_remnq 합>0 open, 0 final."""
+    want = normalize_order_no(no)
+    q = tot = remn = 0
+    seen = False
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        if normalize_order_no(r.get("order_no")) != want:
+            continue
+        seen = True
+        c = _num(r.get("cntr_qty"))
+        q += c
+        tot += c * _num(r.get("cntr_uv"))
+        remn += _num(r.get("ord_remnq"))
+    if not seen:
+        return 0, 0, "none"
+    return q, (tot / q if q else 0), ("open" if remn > 0 else "final")
+
+
 class OrderApi:
     """주문 broker. dry_run이면 주문만 가짜."""
 
@@ -82,9 +119,13 @@ class OrderApi:
         self._eng = ClientEngineApi(self._client)
 
     def place_limit(self, t: str, side: str, qty: int, price: int) -> dict:
+        if self._dry:
+            return {"order_no": f"dry-{t}", "status": "dry_run"}
         return self._client.place_limit(t, side, qty, price)
 
     def place_market(self, t: str, side: str, qty: int) -> dict:
+        if self._dry:
+            return {"order_no": f"dry-{t}", "status": "dry_run"}
         return self._client.place_market(t, side, qty)
 
     def cancel(self, no: str, t: str) -> bool:
@@ -161,6 +202,11 @@ class TimedOrderWorker:
         self._tell(mark, result, body)
 
     def _drop(self, t: str, reason: str) -> None:
+        p = self.st["pos"].get(t) or {}
+        used = self.st.setdefault("used", [])
+        for k in ("no", "sell_no", "mkt_no"):
+            if p.get(k):
+                used.append(p[k])
         self.st["done"][t] = reason
         self.st["pos"].pop(t, None)
         self._dirty = True
@@ -181,7 +227,7 @@ class TimedOrderWorker:
         self.st["pos"][t] = {"t": t, "stage": "sending", **extra,
                              "px": px, "qty": qty, "no": "",
                              "find_by": (now + timedelta(seconds=FIND_S)).isoformat(),
-                             "fails": 0}
+                             "sent_at": now.isoformat(), "fails": 0}
         self.st["orders_sent"] += 1
         self._dirty = True
         self._save()
@@ -198,29 +244,63 @@ class TimedOrderWorker:
             self._dirty = True
             self._tell(HEADLINE_OK, f"매수 주문 {t}",
                        f"{self._tag} {self.E}\n{t} {qty}주 @{px:,}\n주문번호 {p['no']}")
-        elif stt == "unknown":
-            pass  # sending 유지 — 자리는 저장 때 이미 차지
-        else:
+        elif stt == "rejected":
             self.st["orders_sent"] -= 1
             self._drop(t, "거부")
+        else:
+            pass  # sending 유지 — 자리는 저장 때 이미 차지
 
-    def _find_ours(self, t: str, qty: int, px: int | None, side: str):
+    def _find_ours(self, t: str, qty: int, px: int | None, side: str,
+                   sent_at: str | None = None) -> tuple[bool, str | None]:
         try:
             u = self.api.unfilled(side)
             h = self.api.history(self.E, side)
         except Exception:
-            return None
-        found = []
+            return False, None
+        if u is None or h is None:
+            return False, None
+        lo = hi = None
+        if sent_at:
+            try:
+                base = datetime.fromisoformat(sent_at)
+                s0 = (base.hour * 60 + base.minute) * 60 + base.second
+                lo, hi = s0 - 5, s0 + 60
+            except ValueError:
+                pass
+
+        def _in_window(row: dict) -> bool:
+            if lo is None:
+                return True
+            tm = _row_tm(row)
+            if not tm:
+                return True
+            s = (int(tm[0:2]) * 60 + int(tm[2:4])) * 60 + int(tm[4:6])
+            return lo <= s <= hi
+        nos = set()
         if isinstance(u, dict):
             for no, row in u.items():
-                if isinstance(row, dict) and _match(row, t, qty, px):
-                    found.append(str(no))
+                if not isinstance(row, dict):
+                    continue
+                if _match(row, t, qty, px) and _in_window(row):
+                    nos.add(normalize_order_no(no))
         for row in h or []:
-            if isinstance(row, dict) and _match(row, t, qty, px, filled=True):
-                no = row.get("order_no")
-                if no and str(no) not in found:
-                    found.append(str(no))
-        return found[0] if len(found) == 1 else None
+            if not isinstance(row, dict) or not row.get("order_no"):
+                continue
+            if _match(row, t, qty, px, filled=True) and _in_window(row):
+                nos.add(normalize_order_no(row.get("order_no")))
+        nos.discard("")
+        # 자기 번호도 뺀다 — 찾는 칸은 비어 있으므로 문제없다
+        for op in self.st["pos"].values():
+            if not isinstance(op, dict):
+                continue
+            for k in ("no", "sell_no", "mkt_no"):
+                if op.get(k):
+                    nos.discard(normalize_order_no(op.get(k)))
+        for n in self.st.get("used") or []:
+            nos.discard(normalize_order_no(n))
+        if len(nos) == 1:
+            return True, next(iter(nos))
+        return True, None
 
     def _drive(self, t: str, now: datetime) -> None:
         stage = self.st["pos"][t].get("stage")
@@ -253,7 +333,8 @@ class TimedOrderWorker:
 
     def _drive_sending(self, t: str, now: datetime) -> None:
         p = self.st["pos"][t]
-        no = self._find_ours(t, p["qty"], p["px"], "buy")
+        ok, no = self._find_ours(t, p["qty"], p["px"], "buy",
+                                 p.get("sent_at"))
         if no:
             p["stage"] = "wait"
             p["no"] = no
@@ -261,6 +342,11 @@ class TimedOrderWorker:
             self._log("found", t=t, no=no)
             self._tell(HEADLINE_OK, f"매수 주문 {t} (확인됨)",
                        f"{self._tag} {self.E}\n{t} {p['qty']}주 @{p['px']:,}\n주문번호 {no}")
+            return
+        if not ok:
+            self._tell_once(t, "find", HEADLINE_WARN,
+                            f"주문 조회 실패 {t} — 계속 확인",
+                            f"{self._tag} {self.E}\n{t} 조회 실패 — 다음 바퀴에 다시 확인")
             return
         if now >= datetime.fromisoformat(p["find_by"]):
             self._log("find_giveup", t=t)
@@ -272,28 +358,54 @@ class TimedOrderWorker:
         p = self.st["pos"][t]
         if now < self._cancel_at(t, p, now):
             return
-        ok = cancel_confirmed(self.api, p["no"], t, side="buy")
-        if ok and not p.get("cancelled"):
-            p["cancelled"] = True
-            self._dirty = True
-        u = self.api.unfilled("buy")
-        h = self.api.history(self.E, "buy")
+        if p.get("cancelled"):
+            u = self.api.unfilled("buy")
+            h = self.api.history(self.E, "buy")
+            if u is not None and _live(u, p["no"]):
+                ok = cancel_confirmed(self.api, p["no"], t, side="buy")
+                u = self.api.unfilled("buy")
+                h = self.api.history(self.E, "buy")
+            else:
+                ok = True
+        else:
+            ok = cancel_confirmed(self.api, p["no"], t, side="buy")
+            if ok:
+                p["cancelled"] = True
+                self._dirty = True
+            u = self.api.unfilled("buy")
+            h = self.api.history(self.E, "buy")
         qty = avg = 0
         late = ""
         if u is None or h is None:
             late = "조회"
-        elif normalize_order_no(p["no"]) in (u or {}):
+        elif _live(u, p["no"]):
             late = "미체결"
         else:
-            qty, avg = _avg(h, [p["no"]])
-            if qty <= 0 and not p.get("cancelled"):
-                late = "내역"  # 취소 미확인 + 0 = 내역 늦음
-            elif 0 < qty < p["qty"] and not p.get("cancelled"):
-                if p["fails"] + 1 > WAIT_MAX_FAIL:
-                    self._tell(HEADLINE_WARN, f"부분 체결 {t} — 보이는 수량으로 진행",
-                               f"{self._tag} {self.E}\n{t} {qty}/{p['qty']}주 — 취소 미확인")
+            qty, avg, state = _fills(h, p["no"])
+            if state != "none" and p.get("none_n"):
+                p["none_n"] = 0
+                self._dirty = True
+            if state == "open":
+                if qty <= 0:
+                    late = "내역"
+                elif qty < p["qty"]:
+                    if p["fails"] + 1 > WAIT_MAX_FAIL:
+                        why = "취소 확인됨" if p.get("cancelled") else "취소 미확인"
+                        self._tell(HEADLINE_WARN, f"부분 체결 {t} — 보이는 수량으로 진행",
+                                   f"{self._tag} {self.E}\n{t} {qty}/{p['qty']}주 — {why}")
+                    else:
+                        late = "부분"
+            elif state == "none":
+                if p.get("cancelled"):
+                    # 행 없음은 0주 확정이 아니라 늦음일 수 있어 여러 바퀴 연속 볼 때까지 둔다
+                    p["none_n"] = p.get("none_n", 0) + 1
+                    self._dirty = True
+                    if p["none_n"] < NONE_CHECKS:
+                        return
                 else:
-                    late = "부분"
+                    late = "내역"
+            elif qty <= 0 and not p.get("cancelled"):
+                late = "내역"  # final + 0주 + 취소 미확인
         if late == "내역":
             # 취소 확인 조회 실패가 계속돼도 미체결에 없고 체결 0이면 20번 만에 포기
             p["zero_n"] = p.get("zero_n", 0) + 1
@@ -345,6 +457,13 @@ class TimedOrderWorker:
 
     def _drive_hold(self, t: str, now: datetime) -> None:
         p = self.st["pos"][t]
+        if p.get("sell_find_by"):
+            done = self._find_step(t, now, p["buy_qty"], p["tp"], "sell",
+                                   "sell_no",
+                                   f"매도 확인 불가 {t} — 직접 확인",
+                                   f"{self._tag} {self.E}\n{t} 매도 unknown — {p['buy_qty']}주 직접 확인")
+            if not done or p.get("stage") == "stuck":
+                return
         if now >= datetime.fromisoformat(p["buy_at"]) + timedelta(seconds=self._hold_s):
             p["stage"] = "settle"
             self._dirty = True
@@ -362,11 +481,6 @@ class TimedOrderWorker:
             if sold >= p["buy_qty"]:
                 self._sold_done(t, sold, sp)
             return
-        if p.get("sell_find_by"):
-            self._find_step(t, now, p["buy_qty"], p["tp"], "sell", "sell_no",
-                            f"매도 확인 불가 {t} — 직접 확인",
-                            f"{self._tag} {self.E}\n{t} 매도 unknown — {p['buy_qty']}주 직접 확인")
-            return
         if now >= datetime.fromisoformat(p["next_sell"]):
             self._sell_start(t, now)
 
@@ -375,13 +489,19 @@ class TimedOrderWorker:
         """unknown 찾기 한 걸음. 찾거나 기한 지남(stuck) True, 대기 중 False."""
         p = self.st["pos"][t]
         key = slot[:-3] + "_find_by"
-        no = self._find_ours(t, qty, px, side)
+        ok, no = self._find_ours(t, qty, px, side,
+                                 p.get(slot[:-3] + "_sent_at"))
         if no:
             p[slot] = no
             p[key] = ""
             self._dirty = True
             self._log("found", t=t, no=no)
             return True
+        if not ok:
+            self._tell_once(t, "find", HEADLINE_WARN,
+                            f"주문 조회 실패 {t} — 계속 확인",
+                            f"{self._tag} {self.E}\n{t} 조회 실패 — 다음 바퀴에 다시 확인")
+            return False
         if now >= datetime.fromisoformat(p[key]):
             p["stage"] = "stuck"
             self._dirty = True
@@ -399,8 +519,10 @@ class TimedOrderWorker:
             self._tell(HEADLINE_FAIL, f"매도가 이상 {t} — 직접 확인",
                        f"{self._tag} {self.E}\n{t} 익절가 {tp} — 직접 확인")
             return
+        p["sell_find_by"] = (now + timedelta(seconds=FIND_S)).isoformat()
+        p["sell_sent_at"] = now.isoformat()
         self._dirty = True
-        self._save()
+        self._save()  # place 전에 기록해 둬야 도중 중단돼도 찾기 길로 간다
         t0 = time.perf_counter()
         res = self.api.place_limit(t, "sell", p["buy_qty"], tp)
         ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -409,20 +531,29 @@ class TimedOrderWorker:
                   no=res.get("order_no"), ms=ms)
         if stt in ("submitted", "dry_run"):
             p["sell_no"] = str(res.get("order_no"))
-        elif stt == "unknown":
-            p["sell_find_by"] = (now + timedelta(seconds=FIND_S)).isoformat()
-        else:
+            p["sell_find_by"] = ""
+        elif stt == "rejected":
+            p["sell_find_by"] = ""
             p["tries"] += 1
             p["next_sell"] = (now + timedelta(seconds=SELL_RETRY_S)).isoformat()
             if p["tries"] > SELL_MAX_TRY:
                 p["stage"] = "settle"
                 self._tell(HEADLINE_WARN, f"매도 주문 실패 {t} — 시간 정리에 맡김",
                            f"{self._tag} {self.E}\n{t} 지정가 매도 {p['tries']}회 실패")
+        else:
+            pass  # sell_find_by 유지 — 찾기 길로
         self._dirty = True
+        self._save()
 
     def _drive_settle(self, t: str, now: datetime) -> None:
         p = self.st["pos"][t]
         if now < datetime.fromisoformat(p["buy_at"]) + timedelta(seconds=self._hold_s):
+            return
+        if p.get("sell_find_by") and not p.get("sell_no"):
+            self._find_step(t, now, p["buy_qty"], p.get("tp"), "sell",
+                            "sell_no",
+                            f"매도 확인 불가 {t} — 직접 확인",
+                            f"{self._tag} {self.E}\n{t} 매도 unknown — {p['buy_qty']}주 직접 확인")
             return
         if not p.get("mkt_no"):
             if p.get("mkt_find_by"):
@@ -432,29 +563,19 @@ class TimedOrderWorker:
                 return
             if now < datetime.fromisoformat(p.get("next_mkt") or p["buy_at"]):
                 return
-            if p.get("sell_no"):
-                h = self.api.history(self.E, "sell")
-                if h is None:
-                    return
-                sold, sp = _avg(h, [p["sell_no"]])
-                if sold >= p["buy_qty"]:
-                    self._sold_done(t, sold, sp)
-                    return
-                if not cancel_confirmed(self.api, p["sell_no"], t, side="sell"):
-                    self._log("cancel", t=t, side="sell", ok=False)
-                    return
-                h = self.api.history(self.E, "sell")
-                if h is None:
-                    return
-                sold, sp = _avg(h, [p["sell_no"]])
-                remain = p["buy_qty"] - sold
-                if remain <= 0:
-                    self._sold_done(t, sold, sp)
+            if p.get("mkt_qty") and p.get("mkt_tries", 0) > 0:
+                remain = p["mkt_qty"]  # 거절 재시도 — 취소·확정 생략
+            elif p.get("sell_no"):
+                remain = self._settle_remain(t)
+                if remain is None:
                     return
             else:
                 remain = p["buy_qty"]
+            p["mkt_qty"] = remain
+            p["mkt_find_by"] = (now + timedelta(seconds=FIND_S)).isoformat()
+            p["mkt_sent_at"] = now.isoformat()
             self._dirty = True
-            self._save()
+            self._save()  # place 전에 기록해 둬야 도중 중단돼도 찾기 길로 간다
             t0 = time.perf_counter()
             res = self.api.place_market(t, "sell", remain)
             ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -463,11 +584,9 @@ class TimedOrderWorker:
                       no=res.get("order_no"), kind="market", ms=ms)
             if stt in ("submitted", "dry_run"):
                 p["mkt_no"] = str(res.get("order_no"))
-                p["mkt_qty"] = remain
-            elif stt == "unknown":
-                p["mkt_qty"] = remain
-                p["mkt_find_by"] = (now + timedelta(seconds=FIND_S)).isoformat()
-            else:
+                p["mkt_find_by"] = ""
+            elif stt == "rejected":
+                p["mkt_find_by"] = ""
                 p["mkt_tries"] = p.get("mkt_tries", 0) + 1
                 if p["mkt_tries"] > MKT_MAX_TRY:
                     p["stage"] = "stuck"
@@ -476,7 +595,10 @@ class TimedOrderWorker:
                 else:
                     p["next_mkt"] = (now + timedelta(seconds=MKT_RETRY_S)).isoformat()
                     self._log("mkt_retry", t=t, tries=p["mkt_tries"])
+            else:
+                pass  # mkt_find_by 유지 — 찾기 길로
             self._dirty = True
+            self._save()
             return
         h = self.api.history(self.E, "sell")
         if h is None:
@@ -484,6 +606,111 @@ class TimedOrderWorker:
         sold, sp = _avg(h, [p.get("sell_no"), p["mkt_no"]])
         if sold >= p["buy_qty"]:
             self._sold_done(t, sold, sp)
+            return
+        u = self.api.unfilled("sell")
+        if u is None:
+            return
+        if _live(u, p["mkt_no"]):
+            if p.get("mkt_short_n"):
+                p["mkt_short_n"] = 0
+                self._dirty = True
+            return
+        # 미체결에 없는데 모자람 — 자동 재주문 없이 stuck만 알린다
+        p["mkt_short_n"] = p.get("mkt_short_n", 0) + 1
+        self._dirty = True
+        if p["mkt_short_n"] >= ZERO_MAX:
+            p["stage"] = "stuck"
+            self._dirty = True
+            self._tell(HEADLINE_FAIL,
+                       f"시장가 일부 미체결 {t} — {p['buy_qty'] - sold}주 직접 확인",
+                       f"{self._tag} {self.E}\n{t} 시장가 {p.get('mkt_qty')}주 중"
+                       f" {sold}주만 확인 — 직접 확인")
+
+    def _settle_remain(self, t: str) -> int | None:
+        """지정가 매도 정리 뒤 시장가 수량. 미확정이면 None."""
+        p = self.st["pos"][t]
+        u = self.api.unfilled("sell")
+        h = self.api.history(self.E, "sell")
+        if u is None or h is None:
+            return None
+        sold, sp = _avg(h, [p["sell_no"]])
+        if sold >= p["buy_qty"]:
+            self._sold_done(t, sold, sp)
+            return None
+        live = _live(u, p["sell_no"])
+        if live:
+            want = normalize_order_no(p["sell_no"])
+            for no, row in u.items():
+                if isinstance(row, dict) and normalize_order_no(no) == want:
+                    p["sell_left"] = _num(row.get("oso_qty"))
+                    self._dirty = True
+                    break
+        if not p.get("sell_cancelled"):
+            if cancel_confirmed(self.api, p["sell_no"], t, side="sell"):
+                p["sell_cancelled"] = True
+                self._dirty = True
+                h = self.api.history(self.E, "sell")
+                if h is None:
+                    return None
+            else:
+                self._log("cancel", t=t, side="sell", ok=False)
+                if live:
+                    if p.get("sell_fin_n") or p.get("settle_n"):
+                        p["sell_fin_n"] = 0
+                        p["settle_n"] = 0
+                        self._dirty = True
+                    return None
+                _q, _a, state = _fills(h, p["sell_no"])
+                if state != "final":
+                    if p.get("sell_fin_n"):
+                        p["sell_fin_n"] = 0
+                        self._dirty = True
+                    self._settle_wait(t, p)
+                    return None
+                p["sell_fin_n"] = p.get("sell_fin_n", 0) + 1
+                self._dirty = True
+                if p["sell_fin_n"] < NONE_CHECKS:
+                    return None
+                # 미체결에 없고 확정 상태 여러 바퀴 연속 — 취소된 것으로 본다
+                p["sell_cancelled"] = True
+                self._dirty = True
+        sold, sp, state = _fills(h, p["sell_no"])
+        if sold >= p["buy_qty"]:
+            self._sold_done(t, sold, sp)
+            return None
+        if state == "none":
+            p["sell_none_n"] = p.get("sell_none_n", 0) + 1
+            self._dirty = True
+            if p["sell_none_n"] < NONE_CHECKS:
+                return None
+            remain = p["buy_qty"]
+        else:
+            if p.get("sell_none_n"):
+                p["sell_none_n"] = 0
+                self._dirty = True
+            if state == "open":
+                self._settle_wait(t, p)
+                return None
+            remain = p["buy_qty"] - sold
+        if p.get("sell_left") is not None:
+            remain = min(remain, p["sell_left"])
+        if remain <= 0:
+            self._settle_wait(t, p)  # 내역이 따라올 때까지 대기
+            return None
+        if p.get("settle_n"):
+            p["settle_n"] = 0
+            self._dirty = True
+        return remain
+
+    def _settle_wait(self, t: str, p: dict) -> None:
+        """정리 수량 미확정 1바퀴. ZERO_MAX이면 stuck."""
+        p["settle_n"] = p.get("settle_n", 0) + 1
+        self._dirty = True
+        if p["settle_n"] >= ZERO_MAX:
+            p["stage"] = "stuck"
+            self._dirty = True
+            self._tell(HEADLINE_FAIL, f"정리 수량 확인 불가 {t} — 직접 확인",
+                       f"{self._tag} {self.E}\n{t} 정리 수량 확인 불가 — 직접 확인")
 
     def _sold_done(self, t: str, sold: int, sp: float) -> None:
         p = self.st["pos"][t]
