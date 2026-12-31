@@ -1872,7 +1872,7 @@
         "tz": "Asia/Seoul"
       },
       "instructionFile": "ops/batches/vi-watch.md",
-      "timeoutSeconds": 10800,
+      "timeoutSeconds": 14400,
       "runNote": "Windows Task Scheduler is authoritative.",
       "windowsTask": {
         "enabled": true,
