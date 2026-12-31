@@ -77,8 +77,9 @@ class FakeApi:
         self.calls.append(("cancel", oid))
         return True
 
-    def find(self, symbol, side, since, known, price):
-        self.calls.append(("find", symbol, side, since, set(known), price))
+    def find(self, symbol, side, since, known, price, until_epoch=None):
+        self.calls.append(("find", symbol, side, since, set(known), price,
+                           until_epoch))
         if self.find_script:
             return self.find_script.pop(0)
         return True, None
@@ -798,6 +799,17 @@ class FindFilterTest(unittest.TestCase):
             self.assertEqual(api.find("123456", "BUY", since, set(), 9000),
                              (False, None))
 
+    def test_dup_id_open_closed_uses_closed(self):
+        since = datetime(2026, 12, 14, 15, 16, 50, tzinfo=KST).timestamp()
+        o_open = _find_o("O1", at="2026-12-14T15:16:51.000+09:00")
+        o_closed = _find_o("O1", at="2026-12-14T15:16:52.000+09:00",
+                           status="FILLED")
+        _, api = self._api([self._resp([o_open]), self._resp([o_closed])])
+        with mock.patch.object(mm.toss_feed, "_token_get", return_value="T"):
+            ok, o = api.find("123456", "BUY", since, set(), 9000)
+        self.assertTrue(ok)
+        self.assertEqual(o["orderedAt"], "2026-12-14T15:16:52.000+09:00")
+
     def test_since_zero_is_fail(self):
         sess, api = self._api([])
         with mock.patch.object(mm.toss_feed, "_token_get", return_value="T"):
@@ -854,6 +866,65 @@ class UnknownPriceTest(MirrorCase):
             got = [n for n in notified if "주문 확인 안 됨" in n]
             self.assertEqual(len(got), 1)
             self.assertEqual(m.states["123456"]["unknown_of"]["first"], t0)
+
+
+class UntilTest(MirrorCase):
+    def test_slow_place_unknown_finds_late_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, api, clock, notified = self._mirror(tmp)
+            t0 = clock.time()
+            api.place_script = [("unknown", "", "timeout", 70000)]
+            orig_place = api.place
+
+            def _slow_place(symbol, side, price, cid):
+                p = orig_place(symbol, side, price, cid)
+                clock.set(t0 + 70)  # place 가 70초 걸림
+                return p
+
+            api.place = _slow_place
+            m.on_signal(_sig(ts=t0), t0)
+            st = m.states["123456"]
+            self.assertEqual(st["st"], "UNKNOWN")
+            self.assertEqual(st["unknown_of"]["until"], t0 + 70)
+            api.find_script = [(True, {"orderId": "B9"})]
+            m.tick(t0 + 72)
+            f = [c for c in api.calls if c[0] == "find"][0]
+            self.assertEqual((f[3], f[6]), (t0, t0 + 70))
+            self.assertEqual(m.states["123456"]["buy_no"], "B9")
+            # 매도 unknown 도 until 기록
+            m2, api2, clock2, _ = self._mirror(tmp)
+            t1 = clock2.time()
+            self._to_held(m2, api2, "123456", t1)
+            api2.place_script = [("unknown", "", "timeout", 70000)]
+            orig2 = api2.place
+
+            def _slow2(symbol, side, price, cid):
+                p = orig2(symbol, side, price, cid)
+                clock2.set(t1 + 71)
+                return p
+
+            api2.place = _slow2
+            m2.tick(t1 + 1.1)
+            self.assertEqual(m2.states["123456"]["unknown_of"]["until"],
+                             t1 + 71)
+            # 창 끝 = until + 60 → +65초 접수분 찾음, until 없음 → 못 찾음
+            at65 = datetime.fromtimestamp(t0 + 65, tz=KST).isoformat()
+            sess = FakeSess([], get_script=[
+                FakeResp(200, {"result": {"orders": [_find_o("L1", at=at65)],
+                                         "hasNext": False}}),
+                FakeResp(200, {"result": {"orders": [], "hasNext": False}}),
+                FakeResp(200, {"result": {"orders": [_find_o("L1", at=at65)],
+                                         "hasNext": False}}),
+                FakeResp(200, {"result": {"orders": [], "hasNext": False}})])
+            rapi = TossApi("c", "s", session=sess)
+            with mock.patch.object(mm.toss_feed, "_token_get",
+                                    return_value="T"):
+                ok1, o1 = rapi.find("123456", "BUY", t0, set(), 9000,
+                                      t0 + 70)
+                ok2, o2 = rapi.find("123456", "BUY", t0, set(), 9000)
+            self.assertTrue(ok1)
+            self.assertEqual(o1["orderId"], "L1")
+            self.assertEqual((ok2, o2), (True, None))
 
 
 class ParseErrTest(unittest.TestCase):
@@ -979,6 +1050,22 @@ class SellReorderTest(MirrorCase):
             m2.tick(t2 + 6)
             self.assertEqual(m2.states["123456"]["st"], "HELD")
             self.assertEqual(m2.states["123456"]["next"], _ts(E, "10:00:00"))
+
+    def test_tp_reject_near_close_market_at_close(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, api, clock, notified = self._mirror(tmp)
+            close = _ts(E, "10:00:00")
+            self._to_held(m, api, "123456", close - 60)
+            api.place_script = [("rejected", "", "거부", 5)]
+            m.tick(close - 3)  # 정리 3초 전 익절 시도 → 거부
+            self.assertEqual(m.states["123456"]["st"], "HELD")
+            self.assertEqual(m.states["123456"]["next"], close)
+            m.tick(close)  # 정리 시각 → 시장가
+            st = m.states["123456"]
+            self.assertEqual(st["st"], "MKT_OPEN")
+            self.assertIsNone(st["sell_px_plan"])
+            sells = [c for c in api.places() if c[2] == "SELL"]
+            self.assertIsNone(sells[-1][3])
 
 
 class ReviveBytesTest(MirrorCase):
