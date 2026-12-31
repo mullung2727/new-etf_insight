@@ -230,16 +230,17 @@ class TossApi:
         return st == 200
 
     def find(self, symbol: str, side: str, since_epoch: float, known_ids,
-             price: int | None) -> tuple:
+             price: int | None, until_epoch=None) -> tuple:
         """OPEN·CLOSED 목록에서 내 주문 찾기. (조회 성공 여부, 주문|None)."""
         if not since_epoch:
             return False, None  # 시각 모름 — 알림으로만 남김
+        end = max(since_epoch, until_epoch or since_epoch) + 60
         try:
             day = datetime.fromtimestamp(since_epoch, KST).strftime("%Y-%m-%d")
         except (ValueError, OSError, OverflowError):
             return False, None
         known = set(known_ids or ())
-        found = []
+        found = {}
         closed_more = False
         for st in ("OPEN", "CLOSED"):
             try:
@@ -266,7 +267,7 @@ class TossApi:
                 if _num(o.get("quantity")) != 1:
                     continue
                 ts = _epoch(o.get("orderedAt"))
-                if ts is None or ts < since_epoch - 5 or ts > since_epoch + 60:
+                if ts is None or ts < since_epoch - 5 or ts > end:
                     continue
                 if price is not None:
                     if o.get("orderType") != "LIMIT":
@@ -275,12 +276,12 @@ class TossApi:
                         continue
                 elif o.get("orderType") != "MARKET":
                     continue
-                found.append((ts, o))
+                found[_order_id(o)] = (ts, o)  # 같은 번호는 나중(CLOSED) 것
         if len(found) >= 2:
             return False, None  # 어느 것인지 모름 — 조회 실패와 같게
         if not found:
             return (False, None) if closed_more else (True, None)
-        found.sort(key=lambda x: x[0])
+        found = sorted(found.values(), key=lambda x: x[0])
         return True, found[0][1]
 
     def ping(self) -> None:
@@ -456,7 +457,8 @@ class Mirror:
             self._log("buy_reject", t, ms=p.ms, code=p.code, n=st["rejects"])
         else:
             st["st"] = "UNKNOWN"
-            st["unknown_of"] = {"to": "BUYING", "since": recv, "cid": st["buy_cid"]}
+            st["unknown_of"] = {"to": "BUYING", "since": recv, "cid": st["buy_cid"],
+                                "until": self.clock.time()}
             st["next"] = self.clock.time() + 2
             self._log("buy_unknown", t, ms=p.ms, code=p.code)
 
@@ -570,12 +572,13 @@ class Mirror:
                 if st["mkt_rejects"] >= 5:
                     self._to_stuck(t, st, p.code)
                     return
-            st["next"] = now + 10
+            st["next"] = now + 10 if mkt else min(now + 10, self._close_ts_for(st["src"]))
             self._log("sell_reject", t, kind=st["sell_kind"], ms=p.ms, code=p.code)
         else:
             st["st"] = "UNKNOWN"
             st["unknown_of"] = {"to": "MKT_OPEN" if mkt else "TP_OPEN",
-                                "since": now, "cid": st["sell_cid"]}
+                                "since": now, "cid": st["sell_cid"],
+                                "until": self.clock.time()}
             st["find_miss"] = 0
             st["next"] = now + 2
             self._log("sell_unknown", t, kind=st["sell_kind"], ms=p.ms, code=p.code)
@@ -683,7 +686,7 @@ class Mirror:
         side = "BUY" if to == "BUYING" else "SELL"
         px = st.get("limit") if side == "BUY" else st.get("sell_px_plan")
         ok, o = self.api.find(t, side, float(uo.get("since") or 0),
-                              self._known_ids(), px)
+                              self._known_ids(), px, uo.get("until"))
         if not ok:
             st["next"] = now + 2
             self._log("qfail", t, which="find")
