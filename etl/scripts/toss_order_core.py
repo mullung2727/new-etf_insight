@@ -229,8 +229,11 @@ class TossApi:
             return False
         return st == 200
 
-    def find(self, symbol: str, side: str, since_epoch: float, known_ids) -> tuple:
+    def find(self, symbol: str, side: str, since_epoch: float, known_ids,
+             price: int | None) -> tuple:
         """OPEN·CLOSED 목록에서 내 주문 찾기. (조회 성공 여부, 주문|None)."""
+        if not since_epoch:
+            return False, None  # 시각 모름 — 알림으로만 남김
         try:
             day = datetime.fromtimestamp(since_epoch, KST).strftime("%Y-%m-%d")
         except (ValueError, OSError, OverflowError):
@@ -263,9 +266,18 @@ class TossApi:
                 if _num(o.get("quantity")) != 1:
                     continue
                 ts = _epoch(o.get("orderedAt"))
-                if ts is None or ts < since_epoch - 5:
+                if ts is None or ts < since_epoch - 5 or ts > since_epoch + 60:
+                    continue
+                if price is not None:
+                    if o.get("orderType") != "LIMIT":
+                        continue
+                    if _num(o.get("price")) != _num(price):
+                        continue
+                elif o.get("orderType") != "MARKET":
                     continue
                 found.append((ts, o))
+        if len(found) >= 2:
+            return False, None  # 어느 것인지 모름 — 조회 실패와 같게
         if not found:
             return (False, None) if closed_more else (True, None)
         found.sort(key=lambda x: x[0])
@@ -289,6 +301,8 @@ def _parse(r) -> tuple:
     if r.status_code == 200:
         return d.get("result"), ""
     e = d.get("error") or {}
+    if not isinstance(e, dict):
+        return None, f"HTTP {r.status_code} {r.text[:200]}".strip()[:300]
     return None, f"HTTP {r.status_code} {e.get('code', '')} {e.get('message', '')} {r.text[:200]}".strip()[:300]
 
 
@@ -311,6 +325,8 @@ class Mirror:
         self.filled: set[str] = set()   # 매수 체결 종목
         self._close_ts: dict[str, float] = {}
         self._seq = 0
+        self._log_need_nl_check = True  # 첫 기록·직전 실패 다음에만 끝줄바꿈 검사
+        self._log_fail_notified = False  # 기록 실패 알림 하루 1회
         self.buy_ms: list = []  # ok 로 끝난 매수 주문 왕복 ms — 재주문 포함
         self._tp_for = tp_for
         self._close_ts_fn = close_ts
@@ -327,18 +343,34 @@ class Mirror:
         self._seq += 1
         return f"tm{self.E}{t}{purpose}{int(now * 1000)}{self._seq}"
 
-    def _log(self, ev: str, t, **kw) -> None:
+    def _log(self, ev: str, t, **kw) -> bool:
         line = {"ts": self.clock.time(), "ev": ev, "t": t}
         line.update(kw)
         st = self.states.get(t)
         line["st"] = dict(st) if isinstance(st, dict) else None
+        prefix = ""
+        if self._log_need_nl_check:
+            try:
+                with open(self.journal_path, "rb") as rf:
+                    rf.seek(-1, 2)
+                    last = rf.read(1)
+                    if last and last != b"\n":
+                        prefix = "\n"
+            except (FileNotFoundError, OSError, ValueError):
+                pass
         try:
             with open(self.journal_path, "a", encoding="utf-8") as f:
+                if prefix:
+                    f.write(prefix)
                 f.write(json.dumps(line, ensure_ascii=False) + "\n")
                 f.flush()
                 os.fsync(f.fileno())
         except Exception as exc:
             print(f"{self.tag} 기록 실패 — 계속: {exc!r}", flush=True)
+            self._log_need_nl_check = True
+            return False
+        self._log_need_nl_check = False
+        return True
 
     def _alert(self, mark: str, result: str, body: str = "") -> None:
         try:
@@ -388,10 +420,11 @@ class Mirror:
             self._log("drop", t, why=why)
             return
         st = self.states.get(t) or {}
+        sig_ts = _num(msg.get("ts"))
         st.update({"st": "BUYING", "src": msg.get("src"), "close_D": msg.get("close_D"),
                    "rng20": msg.get("rng20"), "limit": int(_num(msg.get("limit"))),
-                   "hold_s": _num(msg.get("hold_s")) or 1.0, "sig_ts": msg.get("ts"),
-                   "sig_age_ms": int((recv - msg.get("ts")) * 1000),
+                   "hold_s": _num(msg.get("hold_s")) or 1.0, "sig_ts": sig_ts,
+                   "sig_age_ms": int((recv - sig_ts) * 1000),
                    "buy_cid": self._cid(t, recv, "B"), "buy_no": None,
                    "buy_at": recv, "buy_ms": None, "buy_px": None,
                    "buy_filled_at": None, "fee_b": 0.0, "tax_b": 0.0,
@@ -401,7 +434,14 @@ class Mirror:
         st.pop("unknown_notified", None)  # 새 신호 — 확인불가 알림 리셋
         self.states[t] = st
         self.signals.add(t)
-        self._log("signal", t, src=st["src"])  # 주문 전 먼저 기록 — 여기서 멈추면 UNKNOWN
+        # 주문 전 먼저 기록 — 여기서 멈추면 UNKNOWN
+        if not self._log("signal", t, src=st["src"]):
+            st["st"] = "IDLE"
+            if not self._log_fail_notified:
+                self._log_fail_notified = True
+                self._alert(HEADLINE_WARN, f"{t} 기록 실패 — 매수 안 함",
+                            f"{self.tag} {self.E}\n{t} 기록 실패 — 주문 안 냄")
+            return
         p = self.api.place(t, "BUY", st["limit"], st["buy_cid"])
         st["buy_ms"] = p.ms
         if p.kind == "ok":
@@ -505,7 +545,12 @@ class Mirror:
         st["sell_at"] = now
         st.pop("unknown_notified", None)  # 새 매도 — 확인불가 알림 리셋
         st["st"] = "MKT_OPEN" if mkt else "TP_OPEN"
-        self._log("sell_intent", t, kind=st["sell_kind"], px=px)  # place 전 기록
+        # 1주뿐이라 두 번 팔리지 않음, 못 파는 쪽이 더 위험 — 기록 실패해도 판다
+        if not self._log("sell_intent", t, kind=st["sell_kind"], px=px):  # place 전 기록
+            if not self._log_fail_notified:
+                self._log_fail_notified = True
+                self._alert(HEADLINE_WARN, f"{t} 기록 실패 — 매도는 계속",
+                            f"{self.tag} {self.E}\n{t} 기록 실패 — 매도는 계속")
         p = self.api.place(t, "SELL", px, st["sell_cid"])
         st["sell_ms"] = p.ms
         if p.kind == "ok":
@@ -523,10 +568,7 @@ class Mirror:
             if mkt:
                 st["mkt_rejects"] = st.get("mkt_rejects", 0) + 1
                 if st["mkt_rejects"] >= 5:
-                    st["st"] = "STUCK"
-                    self._log("stuck", t, code=p.code)
-                    self._alert(HEADLINE_WARN, f"{t} 직접 팔아야 함",
-                                f"{self.tag} {self.E}\n{t} 시장가 5번 거부 — 직접 팔아야 함")
+                    self._to_stuck(t, st, p.code)
                     return
             st["next"] = now + 10
             self._log("sell_reject", t, kind=st["sell_kind"], ms=p.ms, code=p.code)
@@ -537,6 +579,12 @@ class Mirror:
             st["find_miss"] = 0
             st["next"] = now + 2
             self._log("sell_unknown", t, kind=st["sell_kind"], ms=p.ms, code=p.code)
+
+    def _to_stuck(self, t: str, st: dict, code) -> None:
+        st["st"] = "STUCK"
+        self._log("stuck", t, code=code)
+        self._alert(HEADLINE_WARN, f"{t} 직접 팔아야 함",
+                    f"{self.tag} {self.E}\n{t} 시장가 5번 거부 — 직접 팔아야 함")
 
     def _pnl(self, st: dict):
         if st.get("buy_px") is None or st.get("sell_px") is None:
@@ -566,7 +614,7 @@ class Mirror:
             return
         if _status(o) in FINAL:
             st["st"] = "HELD"
-            st["next"] = 0.0
+            st["next"] = min(now + 10, self._close_ts_for(st["src"]))
             self._log("tp_cancelled", t, status=_status(o))
             return
         if now >= self._close_ts_for(st["src"]):
@@ -608,9 +656,12 @@ class Mirror:
             self._to_done(t, st, o)
             return
         if _status(o) in FINAL:
-            st["st"] = "HELD"
             st["mkt_rejects"] = st.get("mkt_rejects", 0) + 1
-            st["next"] = 0.0
+            if st["mkt_rejects"] >= 5:
+                self._to_stuck(t, st, _status(o))
+                return
+            st["st"] = "HELD"
+            st["next"] = now + 10
             self._log("mkt_cancelled", t, status=_status(o), n=st["mkt_rejects"])
             return
         st["next"] = now + 1
@@ -630,13 +681,16 @@ class Mirror:
         uo = st.get("unknown_of") or {}
         to = uo.get("to") or "BUYING"
         side = "BUY" if to == "BUYING" else "SELL"
+        px = st.get("limit") if side == "BUY" else st.get("sell_px_plan")
         ok, o = self.api.find(t, side, float(uo.get("since") or 0),
-                              self._known_ids())
+                              self._known_ids(), px)
         if not ok:
             st["next"] = now + 2
             self._log("qfail", t, which="find")
             since = float(uo.get("since") or 0)
-            if since and now - since >= 60 and not st.get("unknown_notified"):
+            if not since:  # 시각 모름 — 처음 확인한 시각 기준
+                since = float(uo.setdefault("first", now))
+            if now - since >= 60 and not st.get("unknown_notified"):
                 st["unknown_notified"] = True
                 kind = "매수" if side == "BUY" else "매도"
                 self._alert(HEADLINE_WARN, f"{t} 주문 확인 안 됨",
@@ -649,11 +703,13 @@ class Mirror:
                 st["next"] = now + 2
                 return
             if side == "BUY":
-                st["st"] = "DONE"
-                self._log("giveup_buy", t)
-                self._alert(HEADLINE_WARN, f"{t} 매수 확인 불가 — 그날 끝",
-                            f"{self.tag} {self.E}\n{t} 매수 주문을 못 찾음(15회) — 오늘 그 종목 끝")
+                if st["find_miss"] == 15:
+                    self._log("giveup_buy", t)
+                    self._alert(HEADLINE_WARN, f"{t} 매수 확인 불가 — 계속 확인 중, 새로 안 삼",
+                                f"{self.tag} {self.E}\n{t} 매수 주문을 못 찾음(15회) — 계속 확인 중, 새로 안 삼")
+                st["next"] = now + 30
             else:
+                # 1주만 가진 종목이라 앞 매도가 살아 있으면 거래소가 거부한다
                 st["st"] = "HELD"
                 st["next"] = 0.0
                 self._log("giveup_sell", t)
@@ -672,17 +728,14 @@ class Mirror:
     def revive(self) -> None:
         """같은 날 기록 파일에서 종목 상태 되살리기. 깨진 줄은 무시."""
         try:
-            text = self.journal_path.read_text(encoding="utf-8")
+            raw = self.journal_path.read_bytes()
         except FileNotFoundError:
-            return
-        except OSError as exc:
-            print(f"{self.tag} 기록 읽기 실패 — 새로 시작: {exc!r}", flush=True)
             return
         last = {}
         buys = []
-        for ln in text.splitlines():
+        for bln in raw.splitlines():
             try:
-                d = json.loads(ln)
+                d = json.loads(bln.decode("utf-8"))
             except ValueError:
                 continue
             if d.get("ev") == "buy" and isinstance(d.get("ms"), (int, float)):
@@ -711,7 +764,6 @@ class Mirror:
             self.signals.add(t)
             if st.get("buy_px") is not None:
                 self.filled.add(t)
-            self.skip.discard(t)
 
     def flat(self) -> bool:
         return all(st.get("st") in DONE_ST for st in self.states.values())

@@ -77,8 +77,8 @@ class FakeApi:
         self.calls.append(("cancel", oid))
         return True
 
-    def find(self, symbol, side, since, known):
-        self.calls.append(("find", symbol, side, since, set(known)))
+    def find(self, symbol, side, since, known, price):
+        self.calls.append(("find", symbol, side, since, set(known), price))
         if self.find_script:
             return self.find_script.pop(0)
         return True, None
@@ -291,17 +291,29 @@ class UnknownTest(MirrorCase):
             m.tick(t0 + 2.1)
             self.assertEqual(m.states["123456"]["st"], "HELD")
 
-    def test_buy_unknown_15miss_done(self):
+    def test_buy_unknown_15miss_keeps_checking(self):
         with tempfile.TemporaryDirectory() as tmp:
             m, api, clock, notified = self._mirror(tmp)
             t0 = clock.time()
             api.place_script = [("unknown", "", "timeout", 5000)]
-            api.find_script = [(True, None)] * 15
+            api.find_script = [(True, None)] * 16 + [(True, {"orderId": "B9"})]
             m.on_signal(_sig(ts=t0), t0)
             for i in range(15):
                 m.tick(t0 + 2 + i * 2)
-            self.assertEqual(m.states["123456"]["st"], "DONE")  # IDLE 아님
-            self.assertTrue(any("그날 끝" in n for n in notified))
+            st = m.states["123456"]
+            self.assertEqual(st["st"], "UNKNOWN")  # DONE 으로 끝내지 않음
+            self.assertTrue(any("계속 확인 중, 새로 안 삼" in n for n in notified))
+            self.assertEqual(st["next"], t0 + 30 + 30)  # 30초마다 계속
+            n_alerts = len([n for n in notified if "매수 확인 불가" in n])
+            self.assertEqual(n_alerts, 1)
+            m.tick(t0 + 60)  # 16번째도 UNKNOWN, 알림 추가 없음
+            self.assertEqual(m.states["123456"]["st"], "UNKNOWN")
+            self.assertEqual(
+                len([n for n in notified if "매수 확인 불가" in n]), 1)
+            api.orders["B9"] = _o("B9", 0, None)
+            m.tick(t0 + 90)  # 나중에 찾으면 이어서 처리
+            st = m.states["123456"]
+            self.assertEqual((st["st"], st["buy_no"]), ("BUYING", "B9"))
 
     def test_sell_unknown_15miss_held_resell(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -459,7 +471,7 @@ class ReviveTest(MirrorCase):
                                                       skip={"123456", "999999"})
             m2.revive()
             self.assertEqual(m2.states["123456"]["st"], "HELD")
-            self.assertEqual(m2.skip, {"999999"})  # 되살린 종목은 skip 에서 빠짐
+            self.assertEqual(m2.skip, {"123456", "999999"})  # 되살려도 skip 유지 — 남의 보유면 사지 않음
             self.assertEqual(m2.signals, {"123456"})
             self.assertEqual(m2.filled, {"123456"})
 
@@ -688,9 +700,11 @@ class RefreshBlockTest(unittest.TestCase):
 
 
 def _find_o(oid, symbol="123456", side="BUY",
-            at="2026-12-14T15:16:51.407+09:00", status="OPEN"):
+            at="2026-12-14T15:16:51.407+09:00", status="OPEN",
+            otype="LIMIT", price="9000"):
     return {"orderId": oid, "symbol": symbol, "side": side, "quantity": "1",
-            "orderedAt": at, "status": status,
+            "orderedAt": at, "status": status, "orderType": otype,
+            "price": price,
             "execution": {"filledQuantity": "0", "averageFilledPrice": None,
                           "commission": "0", "tax": "0", "filledAt": None}}
 
@@ -704,7 +718,7 @@ class FindTest(unittest.TestCase):
         api = TossApi("c", "s", session=sess)
         since = datetime(2026, 12, 14, 15, 16, 50, tzinfo=KST).timestamp()
         with mock.patch.object(mm.toss_feed, "_token_get", return_value="T"):
-            ok, o = api.find("123456", "BUY", since, set())
+            ok, o = api.find("123456", "BUY", since, set(), 9000)
         self.assertTrue(ok)
         self.assertEqual(o["orderId"], "O9")
         self.assertEqual([g["params"]["status"] for g in sess.gets],
@@ -720,7 +734,8 @@ class FindTest(unittest.TestCase):
             FakeResp(200, {"result": {"orders": [], "hasNext": True}})])
         api = TossApi("c", "s", session=sess)
         with mock.patch.object(mm.toss_feed, "_token_get", return_value="T"):
-            self.assertEqual(api.find("123456", "BUY", _ts(E, "09:05:00"), set()),
+            self.assertEqual(api.find("123456", "BUY", _ts(E, "09:05:00"),
+                                        set(), 9000),
                              (False, None))
 
     def test_known_skips_in_window_order(self):
@@ -731,8 +746,290 @@ class FindTest(unittest.TestCase):
         api = TossApi("c", "s", session=sess)
         since = datetime(2026, 12, 14, 15, 16, 50, tzinfo=KST).timestamp()
         with mock.patch.object(mm.toss_feed, "_token_get", return_value="T"):
-            ok, o = api.find("123456", "BUY", since, {"OLD1"})
+            ok, o = api.find("123456", "BUY", since, {"OLD1"}, 9000)
         self.assertEqual((ok, o), (True, None))  # 5초 안 옛 주문도 known 이면 제외
+
+
+class FindFilterTest(unittest.TestCase):
+    def _api(self, responses):
+        sess = FakeSess([], get_script=responses)
+        return sess, TossApi("c", "s", session=sess)
+
+    def _resp(self, orders, has_next=False):
+        return FakeResp(200, {"result": {"orders": orders,
+                                        "hasNext": has_next}})
+
+    def test_time_upper_bound(self):
+        since = datetime(2026, 12, 14, 15, 16, 50, tzinfo=KST).timestamp()
+        late = _find_o("L1", at="2026-12-14T15:17:51.000+09:00")
+        edge = _find_o("E1", at="2026-12-14T15:17:50.000+09:00")
+        _, api = self._api([self._resp([late]), self._resp([]),
+                            self._resp([edge]), self._resp([])])
+        with mock.patch.object(mm.toss_feed, "_token_get", return_value="T"):
+            self.assertEqual(api.find("123456", "BUY", since, set(), 9000),
+                             (True, None))  # +61초 — 제외
+            ok, o = api.find("123456", "BUY", since, set(), 9000)
+        self.assertTrue(ok)
+        self.assertEqual(o["orderId"], "E1")  # +60초 — 포함
+
+    def test_price_filter(self):
+        since = datetime(2026, 12, 14, 15, 16, 50, tzinfo=KST).timestamp()
+        wrong_px = _find_o("W1", price="9001")
+        limit_o = _find_o("L2")
+        market_o = _find_o("M1", otype="MARKET", price=None)
+        _, api = self._api([self._resp([wrong_px]), self._resp([]),
+                            self._resp([limit_o]), self._resp([]),
+                            self._resp([market_o]), self._resp([])])
+        with mock.patch.object(mm.toss_feed, "_token_get", return_value="T"):
+            self.assertEqual(api.find("123456", "BUY", since, set(), 9000),
+                             (True, None))  # 지정가 다름 — 제외
+            self.assertEqual(api.find("123456", "BUY", since, set(), None),
+                             (True, None))  # 시장가인데 LIMIT — 제외
+            ok, o = api.find("123456", "BUY", since, set(), None)
+        self.assertTrue(ok)
+        self.assertEqual(o["orderId"], "M1")
+
+    def test_two_matches_is_fail(self):
+        since = datetime(2026, 12, 14, 15, 16, 50, tzinfo=KST).timestamp()
+        o1 = _find_o("O1")
+        o2 = _find_o("O2", at="2026-12-14T15:16:52.000+09:00")
+        _, api = self._api([self._resp([o1, o2]), self._resp([])])
+        with mock.patch.object(mm.toss_feed, "_token_get", return_value="T"):
+            self.assertEqual(api.find("123456", "BUY", since, set(), 9000),
+                             (False, None))
+
+    def test_since_zero_is_fail(self):
+        sess, api = self._api([])
+        with mock.patch.object(mm.toss_feed, "_token_get", return_value="T"):
+            self.assertEqual(api.find("123456", "BUY", 0, set(), 9000),
+                             (False, None))
+        self.assertEqual(sess.gets, [])  # 조회 안 함
+
+
+class UnknownPriceTest(MirrorCase):
+    def test_unknown_passes_price(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, api, clock, notified = self._mirror(tmp)
+            t0 = clock.time()
+            api.place_script = [("unknown", "", "timeout", 5000)]
+            api.find_script = [(True, None)]
+            m.on_signal(_sig(ts=t0), t0)
+            m.tick(t0 + 2.1)
+            f = [c for c in api.calls if c[0] == "find"][0]
+            self.assertEqual(f[5], 9000)  # 매수 — limit
+            m2, api2, _, _ = self._mirror(tmp)
+            self._to_held(m2, api2, "123456", t0)
+            api2.place_script = [("unknown", "", "timeout", 5000)]
+            api2.find_script = [(True, None)]
+            m2.tick(t0 + 1.1)
+            self.assertEqual(m2.states["123456"]["st"], "UNKNOWN")
+            m2.tick(t0 + 3.2)
+            f2 = [c for c in api2.calls if c[0] == "find"][0]
+            self.assertEqual(f2[5], int(9000 * 1.05))  # 지정가 매도
+            m3, api3, _, _ = self._mirror(tmp)
+            self._to_held(m3, api3, "123456", t0)
+            api3.place_script = [("unknown", "", "timeout", 5000)]
+            api3.find_script = [(True, None)]
+            t1 = _ts(E, "10:00:01")
+            m3.tick(t1)
+            self.assertEqual(m3.states["123456"]["st"], "UNKNOWN")
+            m3.tick(t1 + 2.1)
+            f3 = [c for c in api3.calls if c[0] == "find"][0]
+            self.assertIsNone(f3[5])  # 시장가 매도
+
+    def test_since_zero_alert_uses_first_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, api, clock, notified = self._mirror(tmp)
+            t0 = clock.time()
+            m.states["123456"] = {"st": "UNKNOWN",
+                                  "unknown_of": {"to": "BUYING", "since": 0},
+                                  "limit": 9000, "ids": [], "find_miss": 0,
+                                  "next": 0.0}
+            api.find_script = [(False, None)] * 3
+            m.tick(t0)
+            m.tick(t0 + 30)
+            self.assertEqual([n for n in notified if "주문 확인 안 됨" in n],
+                             [])
+            m.tick(t0 + 61)
+            got = [n for n in notified if "주문 확인 안 됨" in n]
+            self.assertEqual(len(got), 1)
+            self.assertEqual(m.states["123456"]["unknown_of"]["first"], t0)
+
+
+class ParseErrTest(unittest.TestCase):
+    def test_non_dict_error(self):
+        _, err1 = mm._parse(FakeResp(400, {"error": "boom"}))
+        self.assertIn("HTTP 400", err1)
+        self.assertIn("boom", err1)
+        _, err2 = mm._parse(FakeResp(422, {"error": [{"code": "X"}]}))
+        self.assertIn("HTTP 422", err2)
+
+
+class LogNlTest(MirrorCase):
+    def test_newline_prefix_first_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, api, clock, notified = self._mirror(tmp)
+            jp = Path(tmp) / "j.jsonl"
+            jp.write_bytes(b'{"a":1}')
+            self.assertTrue(m._log("x", "123456"))
+            lines = jp.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertEqual(lines[0], '{"a":1}')
+            self.assertEqual(json.loads(lines[1])["ev"], "x")
+            self.assertFalse(m._log_need_nl_check)
+            self.assertTrue(m._log("y", "123456"))
+            self.assertEqual(len(jp.read_text(encoding="utf-8").splitlines()),
+                             3)
+
+    def test_fail_returns_false_and_rechecks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, api, clock, notified = self._mirror(tmp)
+            m.journal_path = Path(tmp)  # 디렉터리 — 쓰기 실패
+            self.assertFalse(m._log("x", "123456"))
+            self.assertTrue(m._log_need_nl_check)
+            m.journal_path = Path(tmp) / "j2.jsonl"
+            m.journal_path.write_bytes(b'{"a":1}')
+            self.assertTrue(m._log("y", "123456"))
+            lines = m.journal_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual((len(lines), lines[0]), (2, '{"a":1}'))
+
+
+class LogFailOrderTest(MirrorCase):
+    def test_signal_log_fail_no_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, api, clock, notified = self._mirror(tmp)
+            t0 = clock.time()
+            with mock.patch.object(m, "_log", return_value=False):
+                m.on_signal(_sig(ts=t0), t0)
+                m.on_signal(_sig(t="654321", ts=t0), t0)
+            self.assertEqual(api.places(), [])
+            self.assertEqual(m.states["123456"]["st"], "IDLE")
+            self.assertEqual(m.states["654321"]["st"], "IDLE")
+            self.assertEqual(len(notified), 1)  # 같은 날 1회
+            self.assertIn("매수 안 함", notified[0])
+
+    def test_sell_intent_log_fail_still_sells(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, api, clock, notified = self._mirror(tmp)
+            t0 = clock.time()
+            self._to_held(m, api, "123456", t0)
+            m.states["123456"]["next"] = t0 + 100
+            self._to_held(m, api, "654321", t0 + 10)
+            m.states["123456"]["next"] = 0.0
+            n_before = len(api.places())
+            with mock.patch.object(m, "_log", return_value=False):
+                m.tick(t0 + 20)
+            sells = [c for c in api.places()[n_before:] if c[2] == "SELL"]
+            self.assertEqual(len(sells), 2)  # 기록 실패해도 판다
+            self.assertEqual(len(notified), 1)
+            self.assertIn("매도는 계속", notified[0])
+
+
+class SignalTsTest(MirrorCase):
+    def test_string_ts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, api, clock, notified = self._mirror(tmp)
+            t0 = clock.time()
+            m.on_signal(_sig(ts=str(t0)), t0)
+            st = m.states["123456"]
+            self.assertEqual(st["st"], "BUYING")
+            self.assertEqual(st["sig_ts"], t0)
+            self.assertEqual(st["sig_age_ms"], 0)
+
+
+class SellReorderTest(MirrorCase):
+    def test_mkt_final_backoff_then_stuck(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, api, clock, notified = self._mirror(tmp)
+            t0 = clock.time()
+            self._to_held(m, api, "123456", t0)
+            t = _ts(E, "10:00:01")
+            for expect in range(1, 6):
+                m.tick(t)  # HELD → 시장가
+                self.assertEqual(m.states["123456"]["st"], "MKT_OPEN")
+                s = m.states["123456"]["sell_no"]
+                api.orders[s] = _o(s, 0, None, "CANCELED")
+                m.tick(t + 1)
+                if expect < 5:
+                    self.assertEqual(m.states["123456"]["st"], "HELD")
+                    self.assertEqual(m.states["123456"]["next"], t + 11)
+                    t += 11
+                else:
+                    self.assertEqual(m.states["123456"]["st"], "STUCK")
+            self.assertTrue(any("직접 팔아야 함" in n for n in notified))
+
+    def test_tp_final_backoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, api, clock, notified = self._mirror(tmp)
+            t0 = clock.time()
+            self._to_held(m, api, "123456", t0)
+            m.tick(t0 + 1.1)
+            s = m.states["123456"]["sell_no"]
+            api.orders[s] = _o(s, 0, None, "CANCELED")
+            m.tick(t0 + 5)
+            self.assertEqual(m.states["123456"]["st"], "HELD")
+            self.assertEqual(m.states["123456"]["next"], t0 + 15)
+            # 정리 시각이 10초보다 먼저면 정리 시각
+            m2, api2, _, _ = self._mirror(tmp)
+            t2 = _ts(E, "10:00:00") - 10
+            self._to_held(m2, api2, "123456", t2)
+            m2.tick(t2 + 1.1)
+            s2 = m2.states["123456"]["sell_no"]
+            api2.orders[s2] = _o(s2, 0, None, "CANCELED")
+            m2.tick(t2 + 6)
+            self.assertEqual(m2.states["123456"]["st"], "HELD")
+            self.assertEqual(m2.states["123456"]["next"], _ts(E, "10:00:00"))
+
+
+class ReviveBytesTest(MirrorCase):
+    def test_skips_bad_utf8_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            jp = Path(tmp) / "j.jsonl"
+            l1 = json.dumps({"ts": 1, "ev": "buy_fill", "t": "123456",
+                             "st": {"st": "HELD", "src": "A", "buy_px": 9000}},
+                            ensure_ascii=False) + "\n"
+            l3 = json.dumps({"ts": 2, "ev": "buy_fill", "t": "999999",
+                             "st": {"st": "HELD", "src": "A", "buy_px": 8000}},
+                            ensure_ascii=False) + "\n"
+            jp.write_bytes(l1.encode("utf-8") + b"\xff\xff\n"
+                           + l3.encode("utf-8"))
+            m, api, clock, notified = self._mirror(tmp)
+            m.revive()
+            self.assertEqual(m.states["123456"]["st"], "HELD")
+            self.assertEqual(m.states["999999"]["st"], "HELD")
+            self.assertEqual(m.signals, {"123456", "999999"})
+
+    def test_missing_file_is_new_day(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, api, clock, notified = self._mirror(tmp)
+            m.revive()
+            self.assertEqual(m.states, {})
+
+    def test_unreadable_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, api, clock, notified = self._mirror(tmp)
+            m.journal_path = Path(tmp)
+            with self.assertRaises(OSError):
+                m.revive()
+
+
+class ReviveIdleSkipTest(MirrorCase):
+    def test_idle_in_skip_not_bought(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            jp = Path(tmp) / "j.jsonl"
+            jp.write_text(json.dumps({"ts": 1, "ev": "buy_cancelled",
+                                      "t": "123456",
+                                      "st": {"st": "IDLE", "src": "A"}},
+                                     ensure_ascii=False) + "\n",
+                          encoding="utf-8")
+            m, api, clock, notified = self._mirror(tmp, skip={"123456"})
+            m.revive()
+            self.assertEqual(m.states["123456"]["st"], "IDLE")
+            self.assertEqual(m.skip, {"123456"})
+            t0 = clock.time()
+            m.on_signal(_sig(ts=t0), t0)
+            self.assertEqual(api.places(), [])
+            self.assertEqual(m.states["123456"]["st"], "IDLE")
 
 
 if __name__ == "__main__":
