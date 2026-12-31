@@ -74,12 +74,17 @@ def _match(row: dict, t: str, qty: int, px: int | None, *,
 
 
 def _row_tm(row: dict) -> str:
-    """raw.ord_tm에서 숫자 6자리(HHMMSS). 없으면 빈 문자열."""
-    raw = row.get("raw") if isinstance(row, dict) else None
-    if not isinstance(raw, dict):
+    """체결내역 raw.ord_tm, 미체결 tm·raw.tm에서 숫자 6자리(HHMMSS). 없으면 빈 문자열."""
+    if not isinstance(row, dict):
         return ""
-    d = "".join(c for c in str(raw.get("ord_tm") or "") if c.isdigit())
-    return d if len(d) == 6 else ""
+    raw = row.get("raw")
+    if not isinstance(raw, dict):
+        raw = {}
+    for v in (raw.get("ord_tm"), row.get("tm"), raw.get("tm")):
+        d = "".join(c for c in str(v or "") if c.isdigit())
+        if len(d) == 6:
+            return d
+    return ""
 
 
 def _live(u, no: str) -> bool:
@@ -273,7 +278,7 @@ class TimedOrderWorker:
                 return True
             tm = _row_tm(row)
             if not tm:
-                return True
+                return False
             s = (int(tm[0:2]) * 60 + int(tm[2:4])) * 60 + int(tm[4:6])
             return lo <= s <= hi
         nos = set()
@@ -563,9 +568,7 @@ class TimedOrderWorker:
                 return
             if now < datetime.fromisoformat(p.get("next_mkt") or p["buy_at"]):
                 return
-            if p.get("mkt_qty") and p.get("mkt_tries", 0) > 0:
-                remain = p["mkt_qty"]  # 거절 재시도 — 취소·확정 생략
-            elif p.get("sell_no"):
+            if p.get("sell_no"):
                 remain = self._settle_remain(t)
                 if remain is None:
                     return
@@ -621,10 +624,11 @@ class TimedOrderWorker:
         if p["mkt_short_n"] >= ZERO_MAX:
             p["stage"] = "stuck"
             self._dirty = True
+            mkt_sold, _ = _avg(h, [p["mkt_no"]])
             self._tell(HEADLINE_FAIL,
                        f"시장가 일부 미체결 {t} — {p['buy_qty'] - sold}주 직접 확인",
                        f"{self._tag} {self.E}\n{t} 시장가 {p.get('mkt_qty')}주 중"
-                       f" {sold}주만 확인 — 직접 확인")
+                       f" {mkt_sold}주만 확인 — 직접 확인")
 
     def _settle_remain(self, t: str) -> int | None:
         """지정가 매도 정리 뒤 시장가 수량. 미확정이면 None."""
